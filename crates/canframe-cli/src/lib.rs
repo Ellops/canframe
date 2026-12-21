@@ -1,0 +1,103 @@
+//! `DBC` parser, `#![no_std]` Rust code generator, and `SocketCAN` `candump` decoder library.
+
+pub mod candump;
+pub mod codegen;
+pub mod dbc;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use canframe::CanId;
+
+    const MOTOR_DBC: &str = include_str!("../../../examples/motor_drive.dbc");
+    const SAMPLE_LOG: &str = include_str!("../../../examples/sample.candump");
+
+    #[test]
+    fn parses_motor_drive_dbc_with_intel_and_motorola_signals() {
+        let db = dbc::DbcDatabase::parse(MOTOR_DBC).unwrap();
+        assert_eq!(db.version.as_deref(), Some("1.0"));
+        assert_eq!(db.messages.len(), 2);
+
+        let motor = db.find_message(CanId::Standard(0x100)).unwrap();
+        assert_eq!(motor.name, "MotorTelemetry");
+        assert_eq!(motor.signals.len(), 5);
+        assert!(motor.comment.is_some());
+
+        let bms = db.find_message(CanId::Standard(0x200)).unwrap();
+        assert_eq!(bms.name, "BmsStatus");
+        assert_eq!(bms.signals.len(), 5);
+        assert_eq!(
+            bms.signals[2].comment.as_deref(),
+            Some("Estimated pack state of charge.")
+        );
+    }
+
+    #[test]
+    fn overlap_detector_rejects_intel_and_motorola_collisions() {
+        let intel_overlap = r#"
+VERSION "1.0"
+BO_ 100 CollisionIntel: 8 ECU
+ SG_ SigA : 0|12@1+ (1,0) [0|4095] "" HOST
+ SG_ SigB : 10|6@1+ (1,0) [0|63] "" HOST
+"#;
+        let err = dbc::DbcDatabase::parse(intel_overlap).unwrap_err();
+        assert!(matches!(err, dbc::DbcError::BitOverlap { .. }));
+
+        let moto_overlap = r#"
+VERSION "1.0"
+BO_ 200 CollisionMoto: 8 ECU
+ SG_ SigA : 7|12@0+ (1,0) [0|4095] "" HOST
+ SG_ SigB : 12|4@0+ (1,0) [0|15] "" HOST
+"#;
+        let err = dbc::DbcDatabase::parse(moto_overlap).unwrap_err();
+        assert!(matches!(err, dbc::DbcError::BitOverlap { .. }));
+    }
+
+    #[test]
+    fn rejects_signal_extending_past_frame_dlc() {
+        let oob = r#"
+VERSION "1.0"
+BO_ 300 ShortFrame: 4 ECU
+ SG_ TooWide : 28|8@1+ (1,0) [0|255] "" HOST
+"#;
+        let err = dbc::DbcDatabase::parse(oob).unwrap_err();
+        assert!(matches!(err, dbc::DbcError::SignalOutOfFrame { .. }));
+    }
+
+    #[test]
+    fn decodes_sample_candump_into_exact_physical_units() {
+        let db = dbc::DbcDatabase::parse(MOTOR_DBC).unwrap();
+        let frames = candump::decode_candump(&db, SAMPLE_LOG);
+        assert_eq!(frames.len(), 2);
+
+        let m = &frames[0];
+        assert_eq!(m.message, "MotorTelemetry");
+        assert!((m.signals["MotorSpeedRpm"] - 3000.0).abs() < 1e-9);
+        assert!((m.signals["PhaseCurrentA"] - (-12.5)).abs() < 1e-9);
+        assert!((m.signals["ControllerTempC"] - 55.0).abs() < 1e-9);
+        assert!((m.signals["FaultCode"] - 2.0).abs() < 1e-9);
+        assert!((m.signals["Enabled"] - 1.0).abs() < 1e-9);
+
+        let b = &frames[1];
+        assert_eq!(b.message, "BmsStatus");
+        assert!((b.signals["PackVoltageV"] - 48.25).abs() < 1e-9);
+        assert!((b.signals["PackCurrentA"] - (-15.5)).abs() < 1e-9);
+        assert!((b.signals["StateOfChargePct"] - 82.0).abs() < 1e-9);
+        assert!((b.signals["CellMaxTempC"] - 34.0).abs() < 1e-9);
+        assert!((b.signals["BalancingActive"] - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn codegen_emits_no_std_structs_and_methods() {
+        let db = dbc::DbcDatabase::parse(MOTOR_DBC).unwrap();
+        let rust_src = codegen::generate_rust(&db);
+        assert!(rust_src.contains("pub struct MotorTelemetry"));
+        assert!(rust_src.contains("pub struct BmsStatus"));
+        assert!(rust_src.contains("pub const ID: u32 = 0x100;"));
+        assert!(rust_src.contains("pub const ID: u32 = 0x200;"));
+        assert!(rust_src.contains("pub fn decode(frame: &CanFrame)"));
+        assert!(rust_src.contains("pub fn encode(&self, out: &mut [u8])"));
+        assert!(rust_src.contains("ByteOrder::Motorola"));
+        assert!(rust_src.contains("ByteOrder::Intel"));
+    }
+}

@@ -1,0 +1,18 @@
+[package]
+name = "canframe"
+description = "Zero-allocation no_std CAN 2.0B / CAN-FD Intel and Motorola bit-packing signal codec."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[features]
+default = ["std"]
+std = []
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
