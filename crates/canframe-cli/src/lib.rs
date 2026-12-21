@@ -100,4 +100,27 @@ BO_ 300 ShortFrame: 4 ECU
         assert!(rust_src.contains("ByteOrder::Motorola"));
         assert!(rust_src.contains("ByteOrder::Intel"));
     }
+
+    #[test]
+    fn codegen_escapes_names_that_are_rust_keywords() {
+        let dbc = r#"
+VERSION "1.0"
+BO_ 100 Self: 8 ECU
+ SG_ Type : 0|8@1+ (1,0) [0|255] "" HOST
+ SG_ Self : 8|8@1+ (1,0) [0|255] "" HOST
+ SG_ TypeCode : 16|8@1+ (1,0) [0|255] "" HOST
+"#;
+        let db = dbc::DbcDatabase::parse(dbc).unwrap();
+        let rust_src = codegen::generate_rust(&db);
+        assert!(rust_src.contains("pub struct Self_ {"));
+        assert!(rust_src.contains("impl Self_ {"));
+        assert!(rust_src.contains("pub r#type: f64,"));
+        assert!(rust_src.contains("r#type: decode_physical(data, &Self::TYPE_SPEC)?,"));
+        assert!(rust_src.contains("&Self::TYPE_SPEC, self.r#type)?;"));
+        // `self` cannot be a raw identifier, so it gets a suffix instead.
+        assert!(rust_src.contains("pub self_: f64,"));
+        assert!(rust_src.contains("&Self::SELF_SPEC, self.self_)?;"));
+        // Names that only start with a keyword stay as they are.
+        assert!(rust_src.contains("pub type_code: f64,"));
+    }
 }

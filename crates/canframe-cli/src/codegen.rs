@@ -18,7 +18,7 @@ pub fn generate_rust(db: &DbcDatabase) -> String {
     let _ = writeln!(out);
 
     for msg in &db.messages {
-        let struct_name = to_pascal_case(&msg.name);
+        let struct_name = escape_keyword(to_pascal_case(&msg.name));
         if let Some(comment) = &msg.comment {
             let _ = writeln!(out, "/// {comment}");
         }
@@ -28,7 +28,7 @@ pub fn generate_rust(db: &DbcDatabase) -> String {
             if let Some(comment) = &sig.comment {
                 let _ = writeln!(out, "    /// {comment}");
             }
-            let field = to_snake_case(&sig.name);
+            let field = escape_keyword(to_snake_case(&sig.name));
             let _ = writeln!(out, "    pub {field}: f64,");
         }
         let _ = writeln!(out, "}}");
@@ -72,7 +72,7 @@ pub fn generate_rust(db: &DbcDatabase) -> String {
         let _ = writeln!(out, "        let data = frame.payload();");
         let _ = writeln!(out, "        Ok(Self {{");
         for sig in &msg.signals {
-            let field = to_snake_case(&sig.name);
+            let field = escape_keyword(to_snake_case(&sig.name));
             let const_name = format!("{}_SPEC", to_screaming_snake(&sig.name));
             let _ = writeln!(
                 out,
@@ -88,7 +88,7 @@ pub fn generate_rust(db: &DbcDatabase) -> String {
             "    pub fn encode(&self, out: &mut [u8]) -> Result<(), CodecError> {{"
         );
         for sig in &msg.signals {
-            let field = to_snake_case(&sig.name);
+            let field = escape_keyword(to_snake_case(&sig.name));
             let const_name = format!("{}_SPEC", to_screaming_snake(&sig.name));
             let _ = writeln!(
                 out,
@@ -102,6 +102,25 @@ pub fn generate_rust(db: &DbcDatabase) -> String {
     }
 
     out
+}
+
+/// Rust keywords (strict and reserved, through edition 2024) that are valid as raw identifiers.
+const RAW_KEYWORDS: &[&str] = &[
+    "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "do", "dyn",
+    "else", "enum", "extern", "false", "final", "fn", "for", "gen", "if", "impl", "in", "let",
+    "loop", "macro", "match", "mod", "move", "mut", "override", "priv", "pub", "ref", "return",
+    "static", "struct", "trait", "true", "try", "type", "typeof", "unsafe", "unsized", "use",
+    "virtual", "where", "while", "yield",
+];
+
+/// Makes `ident` usable as an identifier: `type` becomes `r#type`. The path keywords
+/// (`self`, `Self`, `super`, `crate`) cannot be raw identifiers, so they get a `_` suffix.
+fn escape_keyword(ident: String) -> String {
+    match ident.as_str() {
+        "self" | "Self" | "super" | "crate" => format!("{ident}_"),
+        other if RAW_KEYWORDS.contains(&other) => format!("r#{ident}"),
+        _ => ident,
+    }
 }
 
 fn to_pascal_case(input: &str) -> String {

@@ -13,7 +13,7 @@ Zero-allocation `#![no_std]`, zero-dependency `CAN` 2.0B / `CAN-FD` signal codec
 - **Strict `#![no_std]` core (`crates/canframe`):** Zero runtime dependencies, zero heap allocations, builds cleanly for `thumbv7em-none-eabihf` (ARM Cortex-M) and `riscv32imc-unknown-none-elf` (ESP32-C3). Uses `core::error::Error` directly.
 - **Intel & Motorola sawtooth bit packing:** Arbitrary offset and bit width (`1..=64`) across 8 B classic `CAN` and 64 B `CAN-FD` payloads, unsigned and two's-complement signed extension, non-clobbering masked writes, strict & saturating physical scaling (`raw * factor + offset`).
 - **Vector `DBC` parser & overlap validator (`canframe-cli::dbc`):** Parses `VERSION`, `BO_`, `SG_`, and `CM_` records with line-numbered errors, rejects out-of-frame signals, and detects bit-level collisions across both Intel and Motorola layouts using the exact same `bit_position()` helper as the runtime codec.
-- **`#![no_std]` Rust codegen (`canframe-cli::codegen`):** Generates typed structs with `ID`, `DLC`, `*_SPEC` constants, `decode(&CanFrame)`, and `encode(&mut [u8])`.
+- **`#![no_std]` Rust codegen (`canframe-cli::codegen`):** Generates typed structs with `ID`, `DLC`, `*_SPEC` constants, `decode(&CanFrame)`, and `encode(&mut [u8])`. Signals named after a Rust keyword become raw identifiers (`Type` -> `r#type`).
 - **`SocketCAN` `candump` decoder (`canframe-cli::candump`):** Parses classic (`123#HEX`) and `CAN-FD` (`123##0HEX`) log lines into physical units as text or JSON.
 
 ### Intel vs. Motorola Sawtooth Bit Order
