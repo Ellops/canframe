@@ -195,6 +195,14 @@ pub enum DbcValueType {
 pub enum DbcError {
     #[error("line {line}: {message}")]
     Syntax { line: usize, message: String },
+    #[error(
+        "line {line}: signal '{signal}' is multiplexed ('{indicator}'), which is not supported"
+    )]
+    MultiplexedSignal {
+        line: usize,
+        signal: String,
+        indicator: String,
+    },
     #[error("message '{message}' has invalid length {dlc} (max 64)")]
     InvalidDlc { message: String, dlc: u8 },
     #[error("signal '{message}.{signal}' has invalid bit length {length} (expected 1..=64)")]
@@ -282,11 +290,24 @@ fn parse_signal(rest: &str, line: usize) -> Result<DbcSignal, DbcError> {
             message: "expected ':' in SG_ definition".to_owned(),
         });
     };
-    let name = name_part.trim().to_owned();
-    if name.is_empty() {
+    let mut name_parts = name_part.split_whitespace();
+    let Some(name) = name_parts.next() else {
         return Err(DbcError::Syntax {
             line,
             message: "missing signal name in SG_".to_owned(),
+        });
+    };
+    if let Some(token) = name_parts.next() {
+        if is_multiplex_indicator(token) {
+            return Err(DbcError::MultiplexedSignal {
+                line,
+                signal: name.to_owned(),
+                indicator: token.to_owned(),
+            });
+        }
+        return Err(DbcError::Syntax {
+            line,
+            message: format!("unexpected '{token}' after signal name '{name}' in SG_"),
         });
     }
     let tail = tail.trim();
@@ -326,7 +347,7 @@ fn parse_signal(rest: &str, line: usize) -> Result<DbcSignal, DbcError> {
         .collect();
 
     Ok(DbcSignal {
-        name,
+        name: name.to_owned(),
         start_bit,
         length,
         byte_order,
@@ -339,6 +360,15 @@ fn parse_signal(rest: &str, line: usize) -> Result<DbcSignal, DbcError> {
         receivers,
         comment: None,
     })
+}
+
+/// Matches the `SG_` multiplexing indicators: `M` (selector), `m<N>` (multiplexed), `m<N>M` (both).
+fn is_multiplex_indicator(token: &str) -> bool {
+    token == "M"
+        || token
+            .strip_prefix('m')
+            .map(|rest| rest.strip_suffix('M').unwrap_or(rest))
+            .is_some_and(|num| !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn parse_bit_spec(

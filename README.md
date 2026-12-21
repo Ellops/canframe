@@ -82,7 +82,7 @@ Tests cover known Intel/Motorola vectors, `CAN-FD` 64-byte signed round-trips, n
 
 ## Limits
 
-- **DBC subset:** Parses `VERSION`, `BO_`, `SG_`, and `CM_` records only. Multiplexed signals (`M` / `m0`), value tables (`VAL_`), attributes (`BA_`), and node/receiver graphs (`BU_`) are not yet supported.
+- **DBC subset:** Parses `VERSION`, `BO_`, `SG_`, and `CM_` records only. Files with multiplexed signals (`M` / `m0`) are rejected with a line-numbered error. Value tables (`VAL_`), attributes (`BA_`), and node/receiver graphs (`BU_`) are not yet supported.
 - **Floating-point scaling precision:** Physical scaling uses `f64`, which loses integer exactness beyond 53 bits for 64-bit raw signals.
 - **`no_std` rounding helper:** To stay zero-dependency without `libm`, `round_nearest` casts via `i128` (ties away from zero), saturating extreme values outside `i128` range.
 - **Bit-by-bit codec:** Runtime `pack_raw`/`unpack_raw` iterates one bit at a time rather than emitting byte-aligned fast paths (adequate for millions of frames/s on desktop and high-rate control loops on MCUs, though specialized shifts would be faster for Motorola fields).
