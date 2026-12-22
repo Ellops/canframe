@@ -1,4 +1,5 @@
-//! Pure-Rust Vector `DBC` parser supporting `VERSION`, `BO_`, `SG_`, and `CM_` with overlap validation.
+//! Pure-Rust Vector `DBC` parser supporting `VERSION`, `BO_`, `SG_`, `CM_`, and `SIG_VALTYPE_`
+//! with overlap validation.
 
 use std::collections::HashMap;
 
@@ -27,6 +28,7 @@ impl DbcDatabase {
     pub fn parse(input: &str) -> Result<Self, DbcError> {
         let mut db = Self::default();
         let mut current_msg_idx: Option<usize> = None;
+        let mut value_types: Vec<ValueTypeEntry> = Vec::new();
 
         for (zero_idx, raw_line) in input.lines().enumerate() {
             let line_no = zero_idx + 1;
@@ -57,11 +59,50 @@ impl DbcDatabase {
             }
             if let Some(rest) = line.strip_prefix("CM_ ") {
                 apply_comment(&mut db, rest.trim(), line_no)?;
+                continue;
+            }
+            // The bare `SIG_VALTYPE_` keyword in the `NS_` list has no trailing space and is skipped.
+            if let Some(rest) = line.strip_prefix("SIG_VALTYPE_ ") {
+                value_types.push(parse_value_type(rest, line_no)?);
             }
         }
 
+        for value_type in &value_types {
+            db.apply_value_type(value_type)?;
+        }
         db.validate_geometry()?;
         Ok(db)
+    }
+
+    /// Marks a signal as `float` / `double`. Entries naming a signal that does not exist are
+    /// ignored: they cannot change how any frame decodes.
+    fn apply_value_type(&mut self, entry: &ValueTypeEntry) -> Result<(), DbcError> {
+        let Some(msg) = self
+            .messages
+            .iter_mut()
+            .find(|m| m.raw_id == entry.raw_id && m.is_extended == entry.is_extended)
+        else {
+            return Ok(());
+        };
+        let Some(sig) = msg.signals.iter_mut().find(|s| s.name == entry.signal) else {
+            return Ok(());
+        };
+        let (value_type, expected) = match entry.kind {
+            ValueTypeKind::Integer => return Ok(()),
+            ValueTypeKind::Float32 => (DbcValueType::Float32, 32),
+            ValueTypeKind::Float64 => (DbcValueType::Float64, 64),
+        };
+        if sig.length != expected {
+            return Err(DbcError::InvalidFloatLength {
+                line: entry.line,
+                message: msg.name.clone(),
+                signal: sig.name.clone(),
+                length: sig.length,
+                expected,
+            });
+        }
+        sig.value_type = value_type;
+        Ok(())
     }
 
     fn validate_geometry(&self) -> Result<(), DbcError> {
@@ -165,6 +206,8 @@ impl DbcSignal {
             value_type: match self.value_type {
                 DbcValueType::Unsigned => ValueType::Unsigned,
                 DbcValueType::Signed => ValueType::Signed,
+                DbcValueType::Float32 => ValueType::Float32,
+                DbcValueType::Float64 => ValueType::Float64,
             },
             factor: self.factor,
             offset: self.offset,
@@ -182,12 +225,29 @@ pub enum DbcByteOrder {
     Motorola,
 }
 
-/// Serializable mirror of [`ValueType`].
+/// Serializable mirror of [`ValueType`]. The sign comes from `SG_`; `SIG_VALTYPE_` marks floats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DbcValueType {
     Unsigned,
     Signed,
+    Float32,
+    Float64,
+}
+
+/// One `SIG_VALTYPE_ <message id> <signal> : <0|1|2>;` line, applied after all signals are read.
+struct ValueTypeEntry {
+    line: usize,
+    raw_id: u32,
+    is_extended: bool,
+    signal: String,
+    kind: ValueTypeKind,
+}
+
+enum ValueTypeKind {
+    Integer,
+    Float32,
+    Float64,
 }
 
 /// Errors produced when parsing or validating a `DBC` file.
@@ -202,6 +262,16 @@ pub enum DbcError {
         line: usize,
         signal: String,
         indicator: String,
+    },
+    #[error(
+        "line {line}: float signal '{message}.{signal}' must be {expected} bits long, not {length}"
+    )]
+    InvalidFloatLength {
+        line: usize,
+        message: String,
+        signal: String,
+        length: u8,
+        expected: u8,
     },
     #[error("message '{message}' has invalid length {dlc} (max 64)")]
     InvalidDlc { message: String, dlc: u8 },
@@ -467,6 +537,42 @@ fn parse_quoted_prefix(s: &str, line: usize) -> Result<(String, &str), DbcError>
             message: "expected quoted unit string in SG_".to_owned(),
         })
     }
+}
+
+fn parse_value_type(rest: &str, line: usize) -> Result<ValueTypeEntry, DbcError> {
+    // Tools write `1024 Signal1 : 1;`; the DBC grammar itself has no colon, so accept both.
+    let body = rest.trim().trim_end_matches(';').replace(':', " ");
+    let tokens: Vec<&str> = body.split_whitespace().collect();
+    let &[id_str, signal, kind_str] = tokens.as_slice() else {
+        return Err(DbcError::Syntax {
+            line,
+            message: "expected 'SIG_VALTYPE_ <message id> <signal> : <0|1|2>;'".to_owned(),
+        });
+    };
+    let raw_val: u32 = id_str.parse().map_err(|_| DbcError::Syntax {
+        line,
+        message: format!("invalid SIG_VALTYPE_ message ID '{id_str}'"),
+    })?;
+    let kind = match kind_str {
+        "0" => ValueTypeKind::Integer,
+        "1" => ValueTypeKind::Float32,
+        "2" => ValueTypeKind::Float64,
+        other => {
+            return Err(DbcError::Syntax {
+                line,
+                message: format!(
+                    "unknown SIG_VALTYPE_ type '{other}' for '{signal}' (expected 0, 1 or 2)"
+                ),
+            })
+        }
+    };
+    Ok(ValueTypeEntry {
+        line,
+        raw_id: raw_val & 0x1FFF_FFFF,
+        is_extended: (raw_val & 0x8000_0000) != 0,
+        signal: signal.to_owned(),
+        kind,
+    })
 }
 
 fn apply_comment(db: &mut DbcDatabase, rest: &str, line: usize) -> Result<(), DbcError> {

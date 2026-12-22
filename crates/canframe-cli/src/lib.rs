@@ -115,6 +115,88 @@ BO_ 5 Status: 8 ECU
         assert!((b.signals["BalancingActive"] - 1.0).abs() < 1e-9);
     }
 
+    const FLOAT_DBC: &str = "VERSION \"1.0\"
+NS_ :
+\tSIG_VALTYPE_
+BO_ 1024 Doubles: 8 ECU
+ SG_ Energy : 0|64@1- (1,0) [0|0] \"J\" HOST
+BO_ 2147483905 Floats: 8 ECU
+ SG_ Temp : 7|32@0- (0.5,10) [0|0] \"degC\" HOST
+ SG_ Count : 32|32@1- (1,0) [0|0] \"\" HOST
+SIG_VALTYPE_ 1024 Energy : 2;
+SIG_VALTYPE_ 2147483905 Temp : 1;
+";
+
+    #[test]
+    fn sig_valtype_signals_decode_as_ieee754_floats() {
+        let db = dbc::DbcDatabase::parse(FLOAT_DBC).unwrap();
+        let doubles = db.find_message(CanId::Standard(0x400)).unwrap();
+        assert_eq!(doubles.signals[0].value_type, dbc::DbcValueType::Float64);
+        let floats = db.find_message(CanId::Extended(0x101)).unwrap();
+        assert_eq!(floats.signals[0].value_type, dbc::DbcValueType::Float32);
+        assert_eq!(floats.signals[1].value_type, dbc::DbcValueType::Signed);
+
+        // Energy holds -0.1_f64 (0xBFB9_9999_9999_999A, Intel). Temp holds 2.0_f32 (Motorola);
+        // Count holds the bits of 1.5_f32 but is an integer.
+        let log = "(1.000000) can0 400#9A9999999999B9BF\n\
+                   (2.000000) can0 00000101#400000000000C03F\n";
+        let frames = candump::decode_candump(&db, log);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].signals["Energy"], -0.1);
+        assert_eq!(frames[1].signals["Temp"], 2.0 * 0.5 + 10.0);
+        assert_eq!(frames[1].signals["Count"], 1_069_547_520.0);
+    }
+
+    #[test]
+    fn sig_valtype_rejects_floats_that_are_not_32_or_64_bits() {
+        let dbc = "VERSION \"1.0\"
+BO_ 5 Bad: 8 ECU
+ SG_ Half : 0|16@1- (1,0) [0|0] \"\" HOST
+SIG_VALTYPE_ 5 Half : 1;
+";
+        let err = dbc::DbcDatabase::parse(dbc).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "line 4: float signal 'Bad.Half' must be 32 bits long, not 16"
+        );
+    }
+
+    #[test]
+    fn sig_valtype_grammar_variants_and_unknown_entries() {
+        let base =
+            "VERSION \"1.0\"\nBO_ 5 Msg: 8 ECU\n SG_ Value : 0|32@1- (1,0) [0|0] \"\" HOST\n";
+        // The DBC grammar has no colon; tools add one. Both mark the signal.
+        for entry in ["SIG_VALTYPE_ 5 Value : 1;", "SIG_VALTYPE_ 5 Value 1;"] {
+            let db = dbc::DbcDatabase::parse(&format!("{base}{entry}\n")).unwrap();
+            assert_eq!(
+                db.messages[0].signals[0].value_type,
+                dbc::DbcValueType::Float32
+            );
+        }
+        // Type 0 keeps the integer sign from SG_; unknown signals cannot be misdecoded, so skip.
+        for entry in ["SIG_VALTYPE_ 5 Value : 0;", "SIG_VALTYPE_ 5 Missing : 1;"] {
+            let db = dbc::DbcDatabase::parse(&format!("{base}{entry}\n")).unwrap();
+            assert_eq!(
+                db.messages[0].signals[0].value_type,
+                dbc::DbcValueType::Signed
+            );
+        }
+        let err =
+            dbc::DbcDatabase::parse(&format!("{base}SIG_VALTYPE_ 5 Value : 3;\n")).unwrap_err();
+        assert!(
+            matches!(err, dbc::DbcError::Syntax { line: 4, .. }),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn codegen_emits_float_value_types() {
+        let db = dbc::DbcDatabase::parse(FLOAT_DBC).unwrap();
+        let rust_src = codegen::generate_rust(&db);
+        assert!(rust_src.contains("value_type: ValueType::Float64,"));
+        assert!(rust_src.contains("value_type: ValueType::Float32,"));
+    }
+
     #[test]
     fn codegen_emits_no_std_structs_and_methods() {
         let db = dbc::DbcDatabase::parse(MOTOR_DBC).unwrap();

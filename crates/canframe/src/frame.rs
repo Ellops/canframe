@@ -11,11 +11,29 @@ pub enum ByteOrder {
     Motorola,
 }
 
-/// Sign representation of a signal's raw integer value.
+/// How a signal's raw bits are read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValueType {
+    /// Unsigned integer (`DBC` `+`).
     Unsigned,
+    /// Two's-complement signed integer (`DBC` `-`).
     Signed,
+    /// IEEE 754 single-precision float, 32 bits (`DBC` `SIG_VALTYPE_ ... : 1`).
+    Float32,
+    /// IEEE 754 double-precision float, 64 bits (`DBC` `SIG_VALTYPE_ ... : 2`).
+    Float64,
+}
+
+impl ValueType {
+    /// Bit length a float signal must have (`32` or `64`); `None` for integer types.
+    #[must_use]
+    pub const fn float_bits(self) -> Option<u8> {
+        match self {
+            Self::Unsigned | Self::Signed => None,
+            Self::Float32 => Some(32),
+            Self::Float64 => Some(64),
+        }
+    }
 }
 
 /// `CAN` arbitration identifier (11-bit standard or 29-bit extended).
@@ -131,14 +149,41 @@ pub struct SignalSpec {
 }
 
 impl SignalSpec {
-    /// Converts a raw unsigned bitfield representation into a scaled physical value.
+    /// Converts a raw bitfield into a scaled physical value (`value * factor + offset`).
+    ///
+    /// Float types read `raw` as IEEE 754 bits (the low 32 bits for [`ValueType::Float32`]).
+    /// This does not check that `length` matches the float width; [`check_length`](Self::check_length)
+    /// does, and `decode_physical` calls it.
     #[must_use]
     pub fn raw_to_physical(&self, raw: u64) -> f64 {
         let numeric = match self.value_type {
             ValueType::Unsigned => raw_to_f64_unsigned(raw),
             ValueType::Signed => raw_to_f64_signed(sign_extend(raw, self.length)),
+            ValueType::Float32 => f64::from(f32::from_bits(low_32_bits(raw))),
+            ValueType::Float64 => f64::from_bits(raw),
         };
         numeric * self.factor + self.offset
+    }
+
+    /// Checks that `length` is `1..=64` and, for float types, exactly the IEEE 754 width.
+    ///
+    /// # Errors
+    /// Returns [`CodecError::InvalidBitLength`] or [`CodecError::InvalidFloatLength`].
+    pub const fn check_length(&self) -> Result<(), CodecError> {
+        if self.length == 0 || self.length > 64 {
+            return Err(CodecError::InvalidBitLength {
+                length: self.length,
+            });
+        }
+        if let Some(expected) = self.value_type.float_bits() {
+            if self.length != expected {
+                return Err(CodecError::InvalidFloatLength {
+                    length: self.length,
+                    expected,
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -148,6 +193,7 @@ pub enum CodecError {
     InvalidCanId { raw: u32 },
     InvalidFrameLength { len: usize, max: usize },
     InvalidBitLength { length: u8 },
+    InvalidFloatLength { length: u8, expected: u8 },
     OutOfBounds { byte: usize, payload_len: usize },
     ZeroScaleFactor,
     ValueOutOfRange,
@@ -162,6 +208,9 @@ impl fmt::Display for CodecError {
             }
             Self::InvalidBitLength { length } => {
                 write!(f, "signal bit length {length} must be within 1..=64")
+            }
+            Self::InvalidFloatLength { length, expected } => {
+                write!(f, "float signal must be {expected} bits long, not {length}")
             }
             Self::OutOfBounds { byte, payload_len } => {
                 write!(
@@ -242,4 +291,9 @@ const fn raw_to_f64_unsigned(raw: u64) -> f64 {
 #[allow(clippy::cast_precision_loss)]
 const fn raw_to_f64_signed(raw: i64) -> f64 {
     raw as f64
+}
+
+#[allow(clippy::cast_possible_truncation)]
+const fn low_32_bits(raw: u64) -> u32 {
+    raw as u32
 }

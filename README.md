@@ -11,8 +11,8 @@ Zero-allocation `#![no_std]`, zero-dependency `CAN` 2.0B / `CAN-FD` signal codec
 ## Features
 
 - **Strict `#![no_std]` core (`crates/canframe`):** Zero runtime dependencies, zero heap allocations, builds cleanly for `thumbv7em-none-eabihf` (ARM Cortex-M) and `riscv32imc-unknown-none-elf` (ESP32-C3). Uses `core::error::Error` directly.
-- **Intel & Motorola sawtooth bit packing:** Arbitrary offset and bit width (`1..=64`) across 8 B classic `CAN` and 64 B `CAN-FD` payloads, unsigned and two's-complement signed extension, non-clobbering masked writes, strict & saturating physical scaling (`raw * factor + offset`).
-- **Vector `DBC` parser & overlap validator (`canframe-cli::dbc`):** Parses `VERSION`, `BO_`, `SG_`, and `CM_` records with line-numbered errors, rejects out-of-frame signals, and detects bit-level collisions across both Intel and Motorola layouts using the exact same `bit_position()` helper as the runtime codec.
+- **Intel & Motorola sawtooth bit packing:** Arbitrary offset and bit width (`1..=64`) across 8 B classic `CAN` and 64 B `CAN-FD` payloads, unsigned, two's-complement signed, and IEEE 754 `float` / `double` raw values, non-clobbering masked writes, strict & saturating physical scaling (`raw * factor + offset`).
+- **Vector `DBC` parser & overlap validator (`canframe-cli::dbc`):** Parses `VERSION`, `BO_`, `SG_`, `CM_`, and `SIG_VALTYPE_` (float and double signals) records with line-numbered errors, rejects out-of-frame signals and floats that are not 32 or 64 bits, and detects bit-level collisions across both Intel and Motorola layouts using the exact same `bit_position()` helper as the runtime codec.
 - **`#![no_std]` Rust codegen (`canframe-cli::codegen`):** Generates typed structs with `ID`, `DLC`, `*_SPEC` constants, `decode(&CanFrame)`, and `encode(&mut [u8])`. Signals named after a Rust keyword become raw identifiers (`Type` -> `r#type`).
 - **`SocketCAN` `candump` decoder (`canframe-cli::candump`):** Parses classic (`123#HEX`) and `CAN-FD` (`123##0HEX`) log lines into physical units as text or JSON.
 
@@ -78,11 +78,11 @@ cargo check -p canframe --no-default-features --target thumbv7em-none-eabihf -j 
 cargo check -p canframe --no-default-features --target riscv32imc-unknown-none-elf -j 2
 ```
 
-Tests cover known Intel/Motorola vectors, `CAN-FD` 64-byte signed round-trips, non-clobbering neighboring writes, `DLC` mapping, `proptest` round-trips across arbitrary bit offsets/widths `1..=64` for both byte orders, `DBC` overlap & out-of-frame rejection, `candump` decoding, and codegen output checks.
+Tests cover known Intel/Motorola vectors, `CAN-FD` 64-byte signed round-trips, non-clobbering neighboring writes, `DLC` mapping, `proptest` round-trips across arbitrary bit offsets/widths `1..=64` for both byte orders, IEEE 754 float/double signals (known vectors and a `proptest` round-trip of random finite `f32` values), `DBC` overlap & out-of-frame rejection, `candump` decoding, and codegen output checks.
 
 ## Limits
 
-- **DBC subset:** Parses `VERSION`, `BO_`, `SG_`, and `CM_` records only. Files with multiplexed signals (`M` / `m0`) are rejected with a line-numbered error. Value tables (`VAL_`), attributes (`BA_`), and node/receiver graphs (`BU_`) are not yet supported.
+- **DBC subset:** Parses `VERSION`, `BO_`, `SG_`, `CM_`, and `SIG_VALTYPE_` records only. Files with multiplexed signals (`M` / `m0`) are rejected with a line-numbered error. Value tables (`VAL_`), attributes (`BA_`), and node/receiver graphs (`BU_`) are not yet supported, so names longer than 32 characters keep the short form written in `SG_` / `BO_` instead of the full `SystemSignalLongSymbol` name.
 - **Floating-point scaling precision:** Physical scaling uses `f64`, which loses integer exactness beyond 53 bits for 64-bit raw signals.
 - **`no_std` rounding helper:** To stay zero-dependency without `libm`, `round_nearest` casts via `i128` (ties away from zero), saturating extreme values outside `i128` range.
 - **Bit-by-bit codec:** Runtime `pack_raw`/`unpack_raw` iterates one bit at a time rather than emitting byte-aligned fast paths (adequate for millions of frames/s on desktop and high-rate control loops on MCUs, though specialized shifts would be faster for Motorola fields).

@@ -117,32 +117,35 @@ pub fn pack_raw(
 
 /// Decodes `spec` from `data` into a physical `f64` value (`raw * factor + offset`).
 ///
+/// Integer signals are read as unsigned or two's-complement; float signals as IEEE 754 bits.
+///
 /// # Errors
-/// Returns [`CodecError`] when signal geometry is invalid or out of bounds.
+/// Returns [`CodecError`] when signal geometry is invalid or out of bounds, or when a float
+/// signal is not exactly 32 ([`ValueType::Float32`]) or 64 ([`ValueType::Float64`]) bits long.
 pub fn decode_physical(data: &[u8], spec: &SignalSpec) -> Result<f64, CodecError> {
+    spec.check_length()?;
     let raw = unpack_raw(data, spec.start_bit, spec.length, spec.byte_order)?;
     Ok(spec.raw_to_physical(raw))
 }
 
 /// Encodes a physical `f64` value into `data` after strict range checking against `spec.length`.
 ///
+/// Integer signals round to the nearest raw step; float signals store the scaled value as is
+/// (narrowed to `f32` for [`ValueType::Float32`]).
+///
 /// # Errors
 /// Returns [`CodecError::ZeroScaleFactor`], [`CodecError::ValueOutOfRange`], or geometry errors.
 pub fn encode_physical(data: &mut [u8], spec: &SignalSpec, value: f64) -> Result<(), CodecError> {
-    if spec.length == 0 || spec.length > 64 {
-        return Err(CodecError::InvalidBitLength {
-            length: spec.length,
-        });
-    }
+    spec.check_length()?;
     if spec.factor == 0.0 || !spec.factor.is_finite() || !value.is_finite() {
         return Err(CodecError::ZeroScaleFactor);
     }
-    let scaled = round_nearest((value - spec.offset) / spec.factor);
+    let scaled = (value - spec.offset) / spec.factor;
     let raw = encode_raw_checked(scaled, spec.length, spec.value_type)?;
     pack_raw(data, spec.start_bit, spec.length, spec.byte_order, raw)
 }
 
-/// Encodes a physical `f64` value into `data`, saturating to the signal's representable bit range.
+/// Encodes a physical `f64` value into `data`, saturating to the signal's representable range.
 ///
 /// # Errors
 /// Returns [`CodecError::ZeroScaleFactor`] or geometry errors.
@@ -151,15 +154,11 @@ pub fn encode_physical_clamped(
     spec: &SignalSpec,
     value: f64,
 ) -> Result<(), CodecError> {
-    if spec.length == 0 || spec.length > 64 {
-        return Err(CodecError::InvalidBitLength {
-            length: spec.length,
-        });
-    }
+    spec.check_length()?;
     if spec.factor == 0.0 || !spec.factor.is_finite() || !value.is_finite() {
         return Err(CodecError::ZeroScaleFactor);
     }
-    let scaled = round_nearest((value - spec.offset) / spec.factor);
+    let scaled = (value - spec.offset) / spec.factor;
     let raw = encode_raw_clamped(scaled, spec.length, spec.value_type);
     pack_raw(data, spec.start_bit, spec.length, spec.byte_order, raw)
 }
@@ -192,6 +191,7 @@ fn round_nearest(x: f64) -> f64 {
 fn encode_raw_checked(scaled: f64, length: u8, value_type: ValueType) -> Result<u64, CodecError> {
     match value_type {
         ValueType::Unsigned => {
+            let scaled = round_nearest(scaled);
             if scaled < 0.0 {
                 return Err(CodecError::ValueOutOfRange);
             }
@@ -207,12 +207,27 @@ fn encode_raw_checked(scaled: f64, length: u8, value_type: ValueType) -> Result<
             Ok(v as u64)
         }
         ValueType::Signed => {
+            let scaled = round_nearest(scaled);
             let (min_i, max_i) = signed_bounds(length);
             if scaled < min_i as f64 || scaled > max_i as f64 {
                 return Err(CodecError::ValueOutOfRange);
             }
             let v = scaled as i64;
             Ok(u64::from_le_bytes(v.to_le_bytes()) & width_mask(length))
+        }
+        ValueType::Float32 => {
+            // `as f32` rounds to the nearest `f32`; anything past `f32::MAX` becomes infinite.
+            let narrowed = scaled as f32;
+            if !narrowed.is_finite() {
+                return Err(CodecError::ValueOutOfRange);
+            }
+            Ok(u64::from(narrowed.to_bits()))
+        }
+        ValueType::Float64 => {
+            if !scaled.is_finite() {
+                return Err(CodecError::ValueOutOfRange);
+            }
+            Ok(scaled.to_bits())
         }
     }
 }
@@ -225,6 +240,7 @@ fn encode_raw_checked(scaled: f64, length: u8, value_type: ValueType) -> Result<
 fn encode_raw_clamped(scaled: f64, length: u8, value_type: ValueType) -> u64 {
     match value_type {
         ValueType::Unsigned => {
+            let scaled = round_nearest(scaled);
             let max_u = width_mask(length);
             if scaled <= 0.0 {
                 0
@@ -235,6 +251,7 @@ fn encode_raw_clamped(scaled: f64, length: u8, value_type: ValueType) -> u64 {
             }
         }
         ValueType::Signed => {
+            let scaled = round_nearest(scaled);
             let (min_i, max_i) = signed_bounds(length);
             let clamped = if scaled <= min_i as f64 {
                 min_i
@@ -245,6 +262,11 @@ fn encode_raw_clamped(scaled: f64, length: u8, value_type: ValueType) -> u64 {
             };
             u64::from_le_bytes(clamped.to_le_bytes()) & width_mask(length)
         }
+        ValueType::Float32 => {
+            let narrowed = scaled.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32;
+            u64::from(narrowed.to_bits())
+        }
+        ValueType::Float64 => scaled.clamp(f64::MIN, f64::MAX).to_bits(),
     }
 }
 

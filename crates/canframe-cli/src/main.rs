@@ -95,6 +95,8 @@ fn run_inspect(dbc_path: &Path) -> Result<()> {
             let sign = match sig.value_type {
                 DbcValueType::Unsigned => "u",
                 DbcValueType::Signed => "i",
+                DbcValueType::Float32 => "f32",
+                DbcValueType::Float64 => "f64",
             };
             println!(
                 "  {:<20} start={:<3} len={:<2} {:<10} ({sign}) scale={} offset={} [{}|{}] \"{}\"",

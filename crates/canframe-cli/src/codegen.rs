@@ -48,6 +48,8 @@ pub fn generate_rust(db: &DbcDatabase) -> String {
             let vtype = match sig.value_type {
                 DbcValueType::Unsigned => "ValueType::Unsigned",
                 DbcValueType::Signed => "ValueType::Signed",
+                DbcValueType::Float32 => "ValueType::Float32",
+                DbcValueType::Float64 => "ValueType::Float64",
             };
             let _ = writeln!(
                 out,

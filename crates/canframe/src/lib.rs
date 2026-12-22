@@ -74,6 +74,94 @@ mod tests {
         assert!((decoded - (-15.5)).abs() < 1e-9);
     }
 
+    fn float_spec(start_bit: u16, byte_order: ByteOrder, value_type: ValueType) -> SignalSpec {
+        SignalSpec {
+            start_bit,
+            length: value_type.float_bits().unwrap(),
+            byte_order,
+            value_type,
+            factor: 1.0,
+            offset: 0.0,
+            min: 0.0,
+            max: 0.0,
+        }
+    }
+
+    #[test]
+    fn float_signals_decode_ieee754_bits_not_integers() {
+        // 1.5_f32 is 0x3FC0_0000; Intel puts its low byte first, at bit 32.
+        let spec = float_spec(32, ByteOrder::Intel, ValueType::Float32);
+        let buf = [0, 0, 0, 0, 0x00, 0x00, 0xC0, 0x3F];
+        assert_eq!(decode_physical(&buf, &spec).unwrap(), 1.5);
+
+        // Motorola float with scaling: 2.0_f32 (0x4000_0000) * 0.5 + 10 = 11.
+        let spec = SignalSpec {
+            factor: 0.5,
+            offset: 10.0,
+            ..float_spec(7, ByteOrder::Motorola, ValueType::Float32)
+        };
+        let buf = [0x40, 0x00, 0x00, 0x00, 0, 0, 0, 0];
+        assert_eq!(decode_physical(&buf, &spec).unwrap(), 11.0);
+
+        // Doubles keep every bit: -0.1 comes back exactly.
+        let spec = float_spec(0, ByteOrder::Intel, ValueType::Float64);
+        assert_eq!(
+            decode_physical(&(-0.1_f64).to_le_bytes(), &spec).unwrap(),
+            -0.1
+        );
+    }
+
+    #[test]
+    fn float_signals_encode_without_rounding_and_check_range() {
+        let spec = float_spec(0, ByteOrder::Intel, ValueType::Float32);
+        let mut buf = [0_u8; 8];
+        encode_physical(&mut buf, &spec, 3.25).unwrap();
+        assert_eq!(&buf[..4], &3.25_f32.to_le_bytes());
+
+        assert_eq!(
+            encode_physical(&mut buf, &spec, 1e39),
+            Err(CodecError::ValueOutOfRange)
+        );
+        encode_physical_clamped(&mut buf, &spec, 1e39).unwrap();
+        assert_eq!(decode_physical(&buf, &spec).unwrap(), f64::from(f32::MAX));
+
+        // A Motorola double fills the frame: MSB at byte 0 bit 7, LSB at byte 7 bit 0.
+        let spec = float_spec(7, ByteOrder::Motorola, ValueType::Float64);
+        encode_physical(&mut buf, &spec, 0.1).unwrap();
+        assert_eq!(buf, 0.1_f64.to_be_bytes());
+        assert_eq!(decode_physical(&buf, &spec).unwrap(), 0.1);
+    }
+
+    #[test]
+    fn float_signals_must_be_exactly_32_or_64_bits() {
+        let half = SignalSpec {
+            length: 16,
+            ..float_spec(0, ByteOrder::Intel, ValueType::Float32)
+        };
+        let expected = CodecError::InvalidFloatLength {
+            length: 16,
+            expected: 32,
+        };
+        assert_eq!(decode_physical(&[0_u8; 8], &half), Err(expected));
+        assert_eq!(encode_physical(&mut [0_u8; 8], &half, 1.0), Err(expected));
+        assert_eq!(
+            encode_physical_clamped(&mut [0_u8; 8], &half, 1.0),
+            Err(expected)
+        );
+
+        let short_double = SignalSpec {
+            length: 32,
+            ..float_spec(0, ByteOrder::Intel, ValueType::Float64)
+        };
+        assert_eq!(
+            decode_physical(&[0_u8; 8], &short_double),
+            Err(CodecError::InvalidFloatLength {
+                length: 32,
+                expected: 64
+            })
+        );
+    }
+
     #[test]
     fn adjacent_signals_do_not_clobber_each_other() {
         let mut buf = [0_u8; 8];
@@ -134,6 +222,25 @@ mod tests {
             prop_assert_eq!(unpack_raw(&buf, start_bit, length, ByteOrder::Motorola).unwrap(), masked);
             let expected_signed = sign_extend(masked, length);
             prop_assert_eq!(unpack_signed(&buf, start_bit, length, ByteOrder::Motorola).unwrap(), expected_signed);
+        }
+
+        #[test]
+        #[allow(clippy::float_cmp)] // The round trip must be exact, not approximately right.
+        fn float32_roundtrip_keeps_every_finite_value(
+            bits in any::<u32>(),
+            start_bit in 0_u16..256,
+            motorola in any::<bool>(),
+            fill in any::<u8>(),
+        ) {
+            let value = f32::from_bits(bits);
+            prop_assume!(value.is_finite());
+            let order = if motorola { ByteOrder::Motorola } else { ByteOrder::Intel };
+            let spec = float_spec(start_bit, order, ValueType::Float32);
+            let mut buf = [fill; 64];
+            encode_physical(&mut buf, &spec, f64::from(value)).unwrap();
+            prop_assert_eq!(unpack_raw(&buf, start_bit, 32, order).unwrap(), u64::from(bits));
+            // `==` rather than bits: `-0.0 * 1 + 0` decodes as `+0.0`, which equals `-0.0`.
+            prop_assert_eq!(decode_physical(&buf, &spec).unwrap(), f64::from(value));
         }
     }
 }
