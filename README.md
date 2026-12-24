@@ -21,6 +21,13 @@ Zero-allocation `#![no_std]`, zero-dependency `CAN` 2.0B / `CAN-FD` signal codec
 - **Intel (`@1`, little-endian):** `start_bit` is the signal's least-significant bit (LSB); consecutive steps increment linearly (`bit + 1`, rolling into `byte + 1, bit 0`).
 - **Motorola (`@0`, big-endian sawtooth):** `start_bit` is the signal's most-significant bit (MSB); each step moves downward within the byte (`bit - 1`), and stepping past `bit 0` jumps to `byte + 1, bit 7`.
 
+## Install
+
+```bash
+cargo add canframe            # the codec, for firmware or a computer
+cargo install canframe-cli    # the `canframe` program
+```
+
 ## CLI Examples
 
 Inspect the included original [`examples/motor_drive.dbc`](examples/motor_drive.dbc) (generic brushless motor controller + BMS telemetry):

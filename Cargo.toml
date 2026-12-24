@@ -18,7 +18,7 @@ pedantic = "warn"
 
 [workspace.dependencies]
 anyhow = "1"
-canframe = { path = "crates/canframe" }
+canframe = { path = "crates/canframe", version = "0.1.0" }
 clap = { version = "4", features = ["derive"] }
 proptest = "1"
 serde = { version = "1", features = ["derive"] }

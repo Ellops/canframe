@@ -1,13 +1,19 @@
 [package]
 name = "canframe-cli"
-description = "DBC parser, no_std Rust code generator, candump decoder, and benchmark CLI for canframe."
+description = "Reads DBC files: checks them, generates no_std Rust code and decodes candump logs"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 authors.workspace = true
+repository = "https://github.com/Ellops/canframe"
+readme = "../../README.md"
+keywords = ["can", "canbus", "dbc", "candump", "codegen"]
+categories = ["command-line-utilities", "embedded", "development-tools"]
 
 [[bin]]
+# The library has the same name, and its documentation is the one to keep.
+doc = false
 name = "canframe"
 path = "src/main.rs"
 

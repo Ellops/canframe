@@ -1,11 +1,15 @@
 [package]
 name = "canframe"
-description = "Zero-allocation no_std CAN 2.0B / CAN-FD Intel and Motorola bit-packing signal codec."
+description = "CAN and CAN FD signal codec for no_std: Intel and Motorola bit order, scaling, IEEE 754 signals"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 authors.workspace = true
+repository = "https://github.com/Ellops/canframe"
+readme = "../../README.md"
+keywords = ["can", "canbus", "dbc", "automotive", "no_std"]
+categories = ["embedded", "no-std::no-alloc", "encoding"]
 
 [features]
 default = ["std"]
