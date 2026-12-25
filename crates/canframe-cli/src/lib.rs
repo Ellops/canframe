@@ -88,6 +88,31 @@ BO_ 300 ShortFrame: 4 ECU
     }
 
     #[test]
+    fn long_names_replace_the_short_ones_everywhere() {
+        let dbc = "VERSION \"1.0\"
+BO_ 5 Short_Message: 8 ECU
+ SG_ Short_Selector M : 0|8@1+ (1,0) [0|255] \"\" HOST
+ SG_ Short_Value m1 : 8|32@1- (1,0) [0|0] \"\" HOST
+CM_ SG_ 5 Short_Value \"A comment.\";
+BA_ \"SystemMessageLongSymbol\" BO_ 5 \"The_Long_Message\";
+BA_ \"SystemSignalLongSymbol\" SG_ 5 Short_Selector \"The_Long_Selector\";
+BA_ \"SystemSignalLongSymbol\" SG_ 5 Short_Value \"The_Long_Value\";
+BA_ \"SystemSignalLongSymbol\" SG_ 6 Short_Value \"Other_Message\";
+BA_ \"GenMsgCycleTime\" BO_ 5 100;
+SIG_VALTYPE_ 5 Short_Value : 1;
+";
+        let db = dbc::DbcDatabase::parse(dbc).unwrap();
+        let msg = &db.messages[0];
+        assert_eq!(msg.name, "The_Long_Message");
+        let value = msg.find_signal("The_Long_Value").unwrap();
+        assert_eq!(value.value_type, dbc::DbcValueType::Float32);
+        assert_eq!(value.comment.as_deref(), Some("A comment."));
+        let frames = candump::decode_candump(&db, "can0 005#010000C03F000000\n");
+        assert_eq!(frames[0].signals["The_Long_Selector"], 1.0);
+        assert_eq!(frames[0].signals["The_Long_Value"], 1.5);
+    }
+
+    #[test]
     fn skips_the_placeholder_message_for_unused_signals() {
         let dbc = "VERSION \"1.0\"
 BO_ 3221225472 VECTOR__INDEPENDENT_SIG_MSG: 0 Vector__XXX

@@ -1,5 +1,5 @@
-//! Pure-Rust Vector `DBC` parser supporting `VERSION`, `BO_`, `SG_`, `CM_`, `SIG_VALTYPE_` and
-//! `SG_MUL_VAL_` with overlap validation.
+//! Pure-Rust Vector `DBC` parser supporting `VERSION`, `BO_`, `SG_`, `CM_`, `SIG_VALTYPE_`,
+//! `SG_MUL_VAL_` and the long names in `BA_`, with overlap validation.
 
 use canframe::{bit_position, unpack_raw, ByteOrder, CanId, SignalSpec, ValueType};
 use serde::Serialize;
@@ -45,6 +45,7 @@ impl DbcDatabase {
         let mut value_types: Vec<ValueTypeEntry> = Vec::new();
         let mut pages: Vec<PageEntry> = Vec::new();
         let mut selections: Vec<SelectionEntry> = Vec::new();
+        let mut long_names: Vec<LongName> = Vec::new();
 
         let input = input.trim_start_matches('\u{feff}');
         for (zero_idx, raw_line) in input.lines().enumerate() {
@@ -100,6 +101,10 @@ impl DbcDatabase {
             }
             if let Some(rest) = line.strip_prefix("SG_MUL_VAL_ ") {
                 selections.push(parse_selection(rest, line_no)?);
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("BA_ ") {
+                long_names.extend(parse_long_name(rest));
             }
         }
 
@@ -122,6 +127,10 @@ impl DbcDatabase {
                     reason: "its selectors select each other".to_owned(),
                 });
             }
+        }
+        // Last, because all other records use the short names.
+        for long_name in long_names {
+            db.apply_long_name(long_name);
         }
         db.validate_geometry()?;
         Ok(db)
@@ -156,6 +165,30 @@ impl DbcDatabase {
         }
         sig.value_type = value_type;
         Ok(())
+    }
+
+    fn apply_long_name(&mut self, entry: LongName) {
+        let Some(msg) = self
+            .messages
+            .iter_mut()
+            .find(|m| m.raw_id == entry.raw_id && m.is_extended == entry.is_extended)
+        else {
+            return;
+        };
+        let Some(short) = entry.signal else {
+            msg.name = entry.name;
+            return;
+        };
+        for sig in &mut msg.signals {
+            if sig.name == short {
+                sig.name.clone_from(&entry.name);
+            }
+            if let Some(multiplexing) = &mut sig.multiplexing {
+                if multiplexing.selector == short {
+                    multiplexing.selector.clone_from(&entry.name);
+                }
+            }
+        }
     }
 
     /// Applies one `SG_MUL_VAL_` record, which names the selector of a signal and all values that
@@ -486,6 +519,15 @@ struct SelectionEntry {
     is_extended: bool,
     signal: String,
     multiplexing: Multiplexing,
+}
+
+/// The full name of a message, or of the signal with the short name `signal`. `BO_` and `SG_` hold
+/// 32 characters at most.
+struct LongName {
+    raw_id: u32,
+    is_extended: bool,
+    signal: Option<String>,
+    name: String,
 }
 
 enum ValueTypeKind {
@@ -858,6 +900,32 @@ fn parse_selection(rest: &str, line: usize) -> Result<SelectionEntry, DbcError> 
         line,
         message: "expected 'SG_MUL_VAL_ <message id> <signal> <selector> <first>-<last>, ...;'"
             .to_owned(),
+    })
+}
+
+/// Reads the two `BA_` attributes that hold long names. All others give `None`.
+fn parse_long_name(rest: &str) -> Option<LongName> {
+    let rest = rest.trim();
+    let (signal_name, rest) = if let Some(rest) = rest.strip_prefix("\"SystemMessageLongSymbol\"") {
+        (false, rest.trim_start().strip_prefix("BO_ ")?)
+    } else {
+        let rest = rest.strip_prefix("\"SystemSignalLongSymbol\"")?;
+        (true, rest.trim_start().strip_prefix("SG_ ")?)
+    };
+    let (id, mut rest) = rest.trim_start().split_once(' ')?;
+    let raw_val: u32 = id.parse().ok()?;
+    let mut signal = None;
+    if signal_name {
+        let (short, after) = rest.trim_start().split_once(' ')?;
+        signal = Some(short.to_owned());
+        rest = after;
+    }
+    let name = unquote(rest.trim().trim_end_matches(';').trim_end());
+    (!name.is_empty()).then_some(LongName {
+        raw_id: raw_val & 0x1FFF_FFFF,
+        is_extended: (raw_val & 0x8000_0000) != 0,
+        signal,
+        name,
     })
 }
 
