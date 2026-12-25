@@ -39,10 +39,10 @@ def main() -> None:
         "Motorola 8 B\n(3 signals)",
         "CAN-FD 64 B\n(5 mixed signals)",
     ]
-    enc_m = [6.535, 3.190, 2.925]
-    dec_m = [19.575, 4.774, 5.903]
-    enc_ns = [153.0, 313.5, 341.9]
-    dec_ns = [51.1, 209.5, 169.4]
+    enc_m = [5.93, 2.64, 2.54]
+    dec_m = [16.92, 4.44, 5.02]
+    enc_ns = [168.5, 379.2, 393.3]
+    dec_ns = [59.1, 225.1, 199.3]
 
     x = np.arange(len(labels))
     w = 0.34

@@ -13,17 +13,12 @@ cargo build --release -j 2 --bin canframe
 
 ## Summary
 
-| Workload | Encode Time | Encode Throughput | Encode ns/frame | Decode Time | Decode Throughput | Decode ns/frame |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Intel 8 B (3 signals) | 153.01 ms | 6,535,469 frames/s | 153.0 ns | 51.09 ms | 19,574,835 frames/s | 51.1 ns |
-| Motorola 8 B (3 signals) | 313.49 ms | 3,189,941 frames/s | 313.5 ns | 209.47 ms | 4,773,990 frames/s | 209.5 ns |
-| CAN-FD 64 B (5 mixed signals) | 341.89 ms | 2,924,898 frames/s | 341.9 ns | 169.39 ms | 5,903,383 frames/s | 169.4 ns |
+Nine runs on 2026-12-25, in ns per frame.
 
-## Raw CLI Output
+| Workload | Encode median | best to worst | Decode median | best to worst |
+| :--- | ---: | ---: | ---: | ---: |
+| Intel 8 B (3 signals) | 168.5 | 164.1 to 179.5 | 59.1 | 57.4 to 60.4 |
+| Motorola 8 B (3 signals) | 379.2 | 360.6 to 413.4 | 225.1 | 220.0 to 262.4 |
+| CAN-FD 64 B (5 mixed signals) | 393.3 | 386.9 to 399.3 | 199.3 | 194.1 to 218.3 |
 
-```text
-canframe benchmark (1000000 frames per workload)
-  Intel 8B (3 signals)           encode: 153.01 ms (   6535469 frames/s,  153.0 ns/frame) | decode:  51.09 ms (  19574835 frames/s,   51.1 ns/frame)
-  Motorola 8B (3 signals)        encode: 313.49 ms (   3189941 frames/s,  313.5 ns/frame) | decode: 209.47 ms (   4773990 frames/s,  209.5 ns/frame)
-  CAN-FD 64B (5 mixed signals)   encode: 341.89 ms (   2924898 frames/s,  341.9 ns/frame) | decode: 169.39 ms (   5903383 frames/s,  169.4 ns/frame)
-```
+An earlier version of this table came from a single run before float signals were added, and was 7 to 21 % faster (51.1, 209.5 and 169.4 ns for decoding).
