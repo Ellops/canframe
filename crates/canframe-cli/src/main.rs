@@ -1,5 +1,6 @@
 //! CLI entrypoint for `canframe`: `inspect`, `decode`, `codegen`, and `bench`.
 
+use std::fmt::Write;
 use std::fs;
 use std::hint::black_box;
 use std::path::{Path, PathBuf};
@@ -9,7 +10,7 @@ use anyhow::{Context, Result};
 use canframe::{decode_physical, encode_physical_clamped, ByteOrder, SignalSpec, ValueType};
 use canframe_cli::candump::decode_candump;
 use canframe_cli::codegen::generate_rust;
-use canframe_cli::dbc::{DbcByteOrder, DbcDatabase, DbcValueType};
+use canframe_cli::dbc::{DbcByteOrder, DbcDatabase, DbcSignal, DbcValueType};
 use clap::{Parser, Subcommand};
 
 #[derive(Debug, Parser)]
@@ -99,7 +100,7 @@ fn run_inspect(dbc_path: &Path) -> Result<()> {
                 DbcValueType::Float64 => "f64",
             };
             println!(
-                "  {:<20} start={:<3} len={:<2} {:<10} ({sign}) scale={} offset={} [{}|{}] \"{}\"",
+                "  {:<20} start={:<3} len={:<2} {:<10} ({sign}) scale={} offset={} [{}|{}] \"{}\"{}",
                 sig.name,
                 sig.start_bit,
                 sig.length,
@@ -108,11 +109,25 @@ fn run_inspect(dbc_path: &Path) -> Result<()> {
                 sig.offset,
                 sig.min,
                 sig.max,
-                sig.unit
+                sig.unit,
+                describe_multiplexing(sig)
             );
         }
     }
     Ok(())
+}
+
+/// For example ` selector` or ` if Mode=1,4-7`; nothing for a plain signal.
+fn describe_multiplexing(sig: &DbcSignal) -> String {
+    let mut text = String::new();
+    if sig.is_selector {
+        text.push_str(" selector");
+    }
+    if let Some(multiplexing) = &sig.multiplexing {
+        let values = multiplexing.values("-", ",");
+        let _ = write!(text, " if {}={values}", multiplexing.selector);
+    }
+    text
 }
 
 fn run_decode(dbc_path: &Path, log_path: &Path, json: bool) -> Result<()> {

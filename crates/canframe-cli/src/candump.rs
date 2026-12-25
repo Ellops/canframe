@@ -60,7 +60,8 @@ pub fn parse_candump_line(line: &str) -> Option<(Option<f64>, String, CanFrame)>
     Some((timestamp, iface, frame))
 }
 
-/// Decodes all recognized frames from `candump` text using `db`.
+/// Decodes all recognized frames from `candump` text using `db`. Of multiplexed signals, only
+/// those that the selector of the frame chooses are in the result.
 #[must_use]
 pub fn decode_candump(db: &DbcDatabase, input: &str) -> Vec<DecodedFrame> {
     let mut decoded = Vec::new();
@@ -73,6 +74,9 @@ pub fn decode_candump(db: &DbcDatabase, input: &str) -> Vec<DecodedFrame> {
         };
         let mut signals = BTreeMap::new();
         for sig in &msg.signals {
+            if !msg.is_active(sig, frame.payload()) {
+                continue;
+            }
             if let Ok(val) = decode_physical(frame.payload(), &sig.spec()) {
                 signals.insert(sig.name.clone(), val);
             }

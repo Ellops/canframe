@@ -1,9 +1,7 @@
-//! Pure-Rust Vector `DBC` parser supporting `VERSION`, `BO_`, `SG_`, `CM_`, and `SIG_VALTYPE_`
-//! with overlap validation.
+//! Pure-Rust Vector `DBC` parser supporting `VERSION`, `BO_`, `SG_`, `CM_`, `SIG_VALTYPE_` and
+//! `SG_MUL_VAL_` with overlap validation.
 
-use std::collections::HashMap;
-
-use canframe::{bit_position, ByteOrder, CanId, SignalSpec, ValueType};
+use canframe::{bit_position, unpack_raw, ByteOrder, CanId, SignalSpec, ValueType};
 use serde::Serialize;
 use thiserror::Error;
 
@@ -29,6 +27,8 @@ impl DbcDatabase {
         let mut db = Self::default();
         let mut current_msg_idx: Option<usize> = None;
         let mut value_types: Vec<ValueTypeEntry> = Vec::new();
+        let mut pages: Vec<PageEntry> = Vec::new();
+        let mut selections: Vec<SelectionEntry> = Vec::new();
 
         for (zero_idx, raw_line) in input.lines().enumerate() {
             let line_no = zero_idx + 1;
@@ -53,7 +53,15 @@ impl DbcDatabase {
                         message: "SG_ appeared before any BO_ message definition".to_owned(),
                     });
                 };
-                let signal = parse_signal(rest.trim(), line_no)?;
+                let (signal, page) = parse_signal(rest.trim(), line_no)?;
+                if let Some(value) = page {
+                    pages.push(PageEntry {
+                        line: line_no,
+                        message: idx,
+                        signal: db.messages[idx].signals.len(),
+                        value,
+                    });
+                }
                 db.messages[idx].signals.push(signal);
                 continue;
             }
@@ -61,14 +69,35 @@ impl DbcDatabase {
                 apply_comment(&mut db, rest.trim(), line_no)?;
                 continue;
             }
-            // The bare `SIG_VALTYPE_` keyword in the `NS_` list has no trailing space and is skipped.
+            // The bare keywords in the `NS_` list have no trailing space and are skipped.
             if let Some(rest) = line.strip_prefix("SIG_VALTYPE_ ") {
                 value_types.push(parse_value_type(rest, line_no)?);
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("SG_MUL_VAL_ ") {
+                selections.push(parse_selection(rest, line_no)?);
             }
         }
 
         for value_type in &value_types {
             db.apply_value_type(value_type)?;
+        }
+        for selection in selections {
+            db.apply_selection(selection)?;
+        }
+        for page in &pages {
+            db.apply_page(page)?;
+        }
+        for page in &pages {
+            let msg = &db.messages[page.message];
+            let sig = &msg.signals[page.signal];
+            if msg.selector_chain(sig).is_none() {
+                return Err(DbcError::InvalidMultiplexing {
+                    line: page.line,
+                    signal: sig.name.clone(),
+                    reason: "its selectors select each other".to_owned(),
+                });
+            }
         }
         db.validate_geometry()?;
         Ok(db)
@@ -105,6 +134,70 @@ impl DbcDatabase {
         Ok(())
     }
 
+    /// Applies one `SG_MUL_VAL_` record, which names the selector of a signal and all values that
+    /// select it. Records about a signal that does not exist are ignored.
+    fn apply_selection(&mut self, entry: SelectionEntry) -> Result<(), DbcError> {
+        let Some(msg) = self
+            .messages
+            .iter_mut()
+            .find(|m| m.raw_id == entry.raw_id && m.is_extended == entry.is_extended)
+        else {
+            return Ok(());
+        };
+        let Some(at) = msg.signals.iter().position(|s| s.name == entry.signal) else {
+            return Ok(());
+        };
+        let selector = msg
+            .signals
+            .iter_mut()
+            .find(|s| s.name == entry.multiplexing.selector);
+        let Some(selector) = selector else {
+            return Err(DbcError::InvalidMultiplexing {
+                line: entry.line,
+                signal: entry.signal,
+                reason: format!(
+                    "its selector '{}' is not in the message",
+                    entry.multiplexing.selector
+                ),
+            });
+        };
+        selector.is_selector = true;
+        msg.signals[at].multiplexing = Some(entry.multiplexing);
+        Ok(())
+    }
+
+    /// Connects a signal marked `m<N>` with the selector of its message, unless `SG_MUL_VAL_` has
+    /// done so.
+    fn apply_page(&mut self, page: &PageEntry) -> Result<(), DbcError> {
+        let signals = &mut self.messages[page.message].signals;
+        if signals[page.signal].multiplexing.is_some() {
+            return Ok(());
+        }
+        let mut selectors = signals
+            .iter()
+            .enumerate()
+            .filter(|(at, s)| s.is_selector && *at != page.signal);
+        let reason = match (selectors.next(), selectors.next()) {
+            (Some((_, selector)), None) => {
+                let selector = selector.name.clone();
+                signals[page.signal].multiplexing = Some(Multiplexing {
+                    selector,
+                    ranges: vec![(page.value, page.value)],
+                });
+                return Ok(());
+            }
+            (None, _) => "its message has no selector (M)",
+            (Some(_), Some(_)) => {
+                "its message has several selectors and no SG_MUL_VAL_ record says which one counts"
+            }
+        };
+        Err(DbcError::InvalidMultiplexing {
+            line: page.line,
+            signal: signals[page.signal].name.clone(),
+            reason: reason.to_owned(),
+        })
+    }
+
     fn validate_geometry(&self) -> Result<(), DbcError> {
         for msg in &self.messages {
             if msg.dlc > 64 {
@@ -114,7 +207,8 @@ impl DbcDatabase {
                 });
             }
             let max_bytes = usize::from(msg.dlc);
-            let mut occupied: HashMap<(usize, u8), &str> = HashMap::new();
+            // The bits of every signal so far, one bit per bit of a 64-byte frame.
+            let mut layouts: Vec<[u64; 8]> = Vec::with_capacity(msg.signals.len());
             for sig in &msg.signals {
                 if sig.length == 0 || sig.length > 64 {
                     return Err(DbcError::InvalidSignalLength {
@@ -123,6 +217,7 @@ impl DbcDatabase {
                         length: sig.length,
                     });
                 }
+                let mut layout = [0_u64; 8];
                 for step in 0..sig.length {
                     let (byte_idx, bit_idx) =
                         bit_position(sig.start_bit, step, sig.spec().byte_order);
@@ -134,16 +229,24 @@ impl DbcDatabase {
                             dlc: msg.dlc,
                         });
                     }
-                    if let Some(existing) = occupied.insert((byte_idx, bit_idx), &sig.name) {
-                        return Err(DbcError::BitOverlap {
-                            message: msg.name.clone(),
-                            first: (*existing).to_owned(),
-                            second: sig.name.clone(),
-                            byte: byte_idx,
-                            bit: bit_idx,
-                        });
-                    }
+                    layout[byte_idx / 8] |= 1 << (byte_idx % 8 * 8 + usize::from(bit_idx));
                 }
+                for (other, taken) in msg.signals.iter().zip(&layouts) {
+                    let shared = (0..8).find(|&word| layout[word] & taken[word] != 0);
+                    let Some(word) = shared else { continue };
+                    if msg.exclude_each_other(other, sig) {
+                        continue;
+                    }
+                    let bit = (layout[word] & taken[word]).trailing_zeros();
+                    return Err(DbcError::BitOverlap {
+                        message: msg.name.clone(),
+                        first: other.name.clone(),
+                        second: sig.name.clone(),
+                        byte: word * 8 + bit as usize / 8,
+                        bit: (bit % 8) as u8,
+                    });
+                }
+                layouts.push(layout);
             }
         }
         Ok(())
@@ -173,6 +276,102 @@ impl DbcMessage {
             CanId::Standard(self.raw_id as u16)
         }
     }
+
+    /// Looks up a signal by name.
+    #[must_use]
+    pub fn find_signal(&self, name: &str) -> Option<&DbcSignal> {
+        self.signals.iter().find(|s| s.name == name)
+    }
+
+    /// Whether `sig` is part of a frame with this `payload`: always for a plain signal, and for a
+    /// multiplexed one if its selector is there too and has a value that selects it.
+    ///
+    /// Selectors are compared as the unsigned number in the frame, before sign and scaling.
+    #[must_use]
+    pub fn is_active(&self, sig: &DbcSignal, payload: &[u8]) -> bool {
+        self.selector_chain(sig).is_some_and(|chain| {
+            chain.iter().all(|(selector, multiplexing)| {
+                let spec = selector.spec();
+                unpack_raw(payload, spec.start_bit, spec.length, spec.byte_order)
+                    .is_ok_and(|raw| multiplexing.selects(raw))
+            })
+        })
+    }
+
+    /// The selectors that decide about `sig`, nearest first, each with the values it needs. `None`
+    /// if a selector is missing or they form a circle.
+    pub(crate) fn selector_chain<'a>(
+        &'a self,
+        sig: &'a DbcSignal,
+    ) -> Option<Vec<(&'a DbcSignal, &'a Multiplexing)>> {
+        let mut chain = Vec::new();
+        let mut current = sig;
+        while let Some(multiplexing) = &current.multiplexing {
+            if chain.len() == self.signals.len() {
+                return None;
+            }
+            current = self.find_signal(&multiplexing.selector)?;
+            chain.push((current, multiplexing));
+        }
+        Some(chain)
+    }
+
+    /// Whether no frame can hold both signals, because they need different values of one selector.
+    fn exclude_each_other(&self, a: &DbcSignal, b: &DbcSignal) -> bool {
+        let (Some(a), Some(b)) = (self.selector_chain(a), self.selector_chain(b)) else {
+            return false;
+        };
+        a.iter().any(|(selector_a, need_a)| {
+            b.iter().any(|(selector_b, need_b)| {
+                selector_a.name == selector_b.name && !need_a.shares_a_value_with(need_b)
+            })
+        })
+    }
+}
+
+/// When a multiplexed signal is in a frame: the raw value of `selector` is in one of `ranges`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Multiplexing {
+    /// Name of the selector signal in the same message.
+    pub selector: String,
+    /// First and last value of each range.
+    pub ranges: Vec<(u64, u64)>,
+}
+
+impl Multiplexing {
+    /// Whether the raw selector value `raw` selects the signal.
+    #[must_use]
+    pub fn selects(&self, raw: u64) -> bool {
+        self.ranges
+            .iter()
+            .any(|&(first, last)| (first..=last).contains(&raw))
+    }
+
+    /// All values as text, for example `1,4-7` for `to` = `-` and `or` = `,`.
+    #[must_use]
+    pub fn values(&self, to: &str, or: &str) -> String {
+        let ranges: Vec<String> = self
+            .ranges
+            .iter()
+            .map(|(first, last)| {
+                if first == last {
+                    first.to_string()
+                } else {
+                    format!("{first}{to}{last}")
+                }
+            })
+            .collect();
+        ranges.join(or)
+    }
+
+    fn shares_a_value_with(&self, other: &Self) -> bool {
+        self.ranges.iter().any(|&(first, last)| {
+            other
+                .ranges
+                .iter()
+                .any(|&(from, to)| first <= to && from <= last)
+        })
+    }
 }
 
 /// Parsed `SG_` signal record.
@@ -190,6 +389,10 @@ pub struct DbcSignal {
     pub unit: String,
     pub receivers: Vec<String>,
     pub comment: Option<String>,
+    /// The value of this signal decides which multiplexed signals are in the frame (`M`).
+    pub is_selector: bool,
+    /// Set for a signal that is only in some frames (`m<N>`).
+    pub multiplexing: Option<Multiplexing>,
 }
 
 impl DbcSignal {
@@ -244,6 +447,23 @@ struct ValueTypeEntry {
     kind: ValueTypeKind,
 }
 
+/// The `m<value>` mark of signal number `signal` in message number `message`.
+struct PageEntry {
+    line: usize,
+    message: usize,
+    signal: usize,
+    value: u64,
+}
+
+/// One `SG_MUL_VAL_ <message id> <signal> <selector> <first>-<last>, ...;` line.
+struct SelectionEntry {
+    line: usize,
+    raw_id: u32,
+    is_extended: bool,
+    signal: String,
+    multiplexing: Multiplexing,
+}
+
 enum ValueTypeKind {
     Integer,
     Float32,
@@ -255,13 +475,11 @@ enum ValueTypeKind {
 pub enum DbcError {
     #[error("line {line}: {message}")]
     Syntax { line: usize, message: String },
-    #[error(
-        "line {line}: signal '{signal}' is multiplexed ('{indicator}'), which is not supported"
-    )]
-    MultiplexedSignal {
+    #[error("line {line}: signal '{signal}' is multiplexed, but {reason}")]
+    InvalidMultiplexing {
         line: usize,
         signal: String,
-        indicator: String,
+        reason: String,
     },
     #[error(
         "line {line}: float signal '{message}.{signal}' must be {expected} bits long, not {length}"
@@ -352,8 +570,9 @@ fn parse_message(rest: &str, line: usize) -> Result<DbcMessage, DbcError> {
     })
 }
 
-fn parse_signal(rest: &str, line: usize) -> Result<DbcSignal, DbcError> {
-    // Format: <name> : <start>|<len>@<order><sign> (<factor>,<offset>) [<min>|<max>] "<unit>" <receivers>
+/// Parses a signal and, if it is marked `m<N>`, the selector value N.
+fn parse_signal(rest: &str, line: usize) -> Result<(DbcSignal, Option<u64>), DbcError> {
+    // Format: <name> [M|m<N>|m<N>M] : <start>|<len>@<order><sign> (<factor>,<offset>) [<min>|<max>] "<unit>" <receivers>
     let Some((name_part, tail)) = rest.split_once(':') else {
         return Err(DbcError::Syntax {
             line,
@@ -367,19 +586,17 @@ fn parse_signal(rest: &str, line: usize) -> Result<DbcSignal, DbcError> {
             message: "missing signal name in SG_".to_owned(),
         });
     };
-    if let Some(token) = name_parts.next() {
-        if is_multiplex_indicator(token) {
-            return Err(DbcError::MultiplexedSignal {
-                line,
-                signal: name.to_owned(),
-                indicator: token.to_owned(),
-            });
-        }
+    let indicator = name_parts.next();
+    let parsed = indicator.map_or(Some((false, None)), parse_multiplex_indicator);
+    let (Some((is_selector, page)), None) = (parsed, name_parts.next()) else {
         return Err(DbcError::Syntax {
             line,
-            message: format!("unexpected '{token}' after signal name '{name}' in SG_"),
+            message: format!(
+                "unexpected '{}' after signal name '{name}' in SG_",
+                name_part.trim()[name.len()..].trim()
+            ),
         });
-    }
+    };
     let tail = tail.trim();
     let mut parts = tail.split_whitespace();
     let Some(bit_spec) = parts.next() else {
@@ -416,7 +633,7 @@ fn parse_signal(rest: &str, line: usize) -> Result<DbcSignal, DbcError> {
         .map(str::to_owned)
         .collect();
 
-    Ok(DbcSignal {
+    let signal = DbcSignal {
         name: name.to_owned(),
         start_bit,
         length,
@@ -429,16 +646,27 @@ fn parse_signal(rest: &str, line: usize) -> Result<DbcSignal, DbcError> {
         unit,
         receivers,
         comment: None,
-    })
+        is_selector,
+        multiplexing: None,
+    };
+    Ok((signal, page))
 }
 
-/// Matches the `SG_` multiplexing indicators: `M` (selector), `m<N>` (multiplexed), `m<N>M` (both).
-fn is_multiplex_indicator(token: &str) -> bool {
-    token == "M"
-        || token
-            .strip_prefix('m')
-            .map(|rest| rest.strip_suffix('M').unwrap_or(rest))
-            .is_some_and(|num| !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()))
+/// Reads the `SG_` multiplexing indicators `M` (selector), `m<N>` (multiplexed) and `m<N>M`
+/// (both) as whether the signal is a selector, and N.
+fn parse_multiplex_indicator(token: &str) -> Option<(bool, Option<u64>)> {
+    if token == "M" {
+        return Some((true, None));
+    }
+    let rest = token.strip_prefix('m')?;
+    let (digits, is_selector) = rest
+        .strip_suffix('M')
+        .map_or((rest, false), |digits| (digits, true));
+    // `parse` alone would also take "+5".
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((is_selector, Some(digits.parse().ok()?)))
 }
 
 fn parse_bit_spec(
@@ -572,6 +800,40 @@ fn parse_value_type(rest: &str, line: usize) -> Result<ValueTypeEntry, DbcError>
         is_extended: (raw_val & 0x8000_0000) != 0,
         signal: signal.to_owned(),
         kind,
+    })
+}
+
+fn parse_selection(rest: &str, line: usize) -> Result<SelectionEntry, DbcError> {
+    // Format: <message id> <signal> <selector> <first>-<last>, <first>-<last>, ...;
+    let parsed = (|| {
+        let (id, rest) = rest.trim().split_once(' ')?;
+        let (signal, rest) = rest.trim_start().split_once(' ')?;
+        let (selector, rest) = rest.trim_start().split_once(' ')?;
+        let raw_val: u32 = id.parse().ok()?;
+        let ranges = rest
+            .trim_end_matches(|c: char| c == ';' || c.is_whitespace())
+            .split(',')
+            .map(|range| {
+                let (first, last) = range.split_once('-')?;
+                let range: (u64, u64) = (first.trim().parse().ok()?, last.trim().parse().ok()?);
+                (range.0 <= range.1).then_some(range)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(SelectionEntry {
+            line,
+            raw_id: raw_val & 0x1FFF_FFFF,
+            is_extended: (raw_val & 0x8000_0000) != 0,
+            signal: signal.to_owned(),
+            multiplexing: Multiplexing {
+                selector: selector.to_owned(),
+                ranges,
+            },
+        })
+    })();
+    parsed.ok_or_else(|| DbcError::Syntax {
+        line,
+        message: "expected 'SG_MUL_VAL_ <message id> <signal> <selector> <first>-<last>, ...;'"
+            .to_owned(),
     })
 }
 

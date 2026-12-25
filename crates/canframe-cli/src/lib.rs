@@ -65,23 +65,6 @@ BO_ 300 ShortFrame: 4 ECU
     }
 
     #[test]
-    fn rejects_multiplexed_signals_instead_of_misdecoding_them() {
-        for (signal, expected) in [("Sel M", "M"), ("Torque m0", "m0"), ("Nested m12M", "m12M")] {
-            let dbc = format!(
-                "VERSION \"1.0\"\nBO_ 5 Mux: 8 ECU\n SG_ {signal} : 0|8@1+ (1,0) [0|255] \"\" HOST\n"
-            );
-            let err = dbc::DbcDatabase::parse(&dbc).unwrap_err();
-            assert!(
-                err.to_string().starts_with("line 3: ")
-                    && err
-                        .to_string()
-                        .contains(&format!("multiplexed ('{expected}')")),
-                "unexpected error: {err}"
-            );
-        }
-    }
-
-    #[test]
     fn rejects_unknown_token_after_signal_name() {
         let dbc = r#"
 VERSION "1.0"
