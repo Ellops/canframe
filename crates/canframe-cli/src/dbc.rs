@@ -5,6 +5,10 @@ use canframe::{bit_position, unpack_raw, ByteOrder, CanId, SignalSpec, ValueType
 use serde::Serialize;
 use thiserror::Error;
 
+/// The message that Vector's tools add for signals that belong to no message. It has no length and
+/// is never sent.
+const PLACEHOLDER: &str = "VECTOR__INDEPENDENT_SIG_MSG";
+
 /// Parsed `DBC` database.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct DbcDatabase {
@@ -19,6 +23,17 @@ impl DbcDatabase {
         self.messages.iter().find(|m| m.can_id() == id)
     }
 
+    /// Parses a `DBC` file as it is on disk: UTF-8, or Windows-1252 as Vector's tools write it.
+    ///
+    /// # Errors
+    /// Returns [`DbcError`] like [`parse`](Self::parse).
+    pub fn parse_bytes(input: &[u8]) -> Result<Self, DbcError> {
+        match std::str::from_utf8(input) {
+            Ok(text) => Self::parse(text),
+            Err(_) => Self::parse(&windows_1252(input)),
+        }
+    }
+
     /// Parses a `DBC` text document and validates signal bounds and bit-overlap collisions.
     ///
     /// # Errors
@@ -26,10 +41,12 @@ impl DbcDatabase {
     pub fn parse(input: &str) -> Result<Self, DbcError> {
         let mut db = Self::default();
         let mut current_msg_idx: Option<usize> = None;
+        let mut in_placeholder = false;
         let mut value_types: Vec<ValueTypeEntry> = Vec::new();
         let mut pages: Vec<PageEntry> = Vec::new();
         let mut selections: Vec<SelectionEntry> = Vec::new();
 
+        let input = input.trim_start_matches('\u{feff}');
         for (zero_idx, raw_line) in input.lines().enumerate() {
             let line_no = zero_idx + 1;
             let line = raw_line.trim();
@@ -42,11 +59,18 @@ impl DbcDatabase {
             }
             if let Some(rest) = line.strip_prefix("BO_ ") {
                 let msg = parse_message(rest.trim(), line_no)?;
+                in_placeholder = msg.name == PLACEHOLDER;
+                if in_placeholder {
+                    continue;
+                }
                 db.messages.push(msg);
                 current_msg_idx = Some(db.messages.len() - 1);
                 continue;
             }
             if let Some(rest) = line.strip_prefix("SG_ ") {
+                if in_placeholder {
+                    continue;
+                }
                 let Some(idx) = current_msg_idx else {
                     return Err(DbcError::Syntax {
                         line: line_no,
@@ -881,6 +905,22 @@ fn apply_comment(db: &mut DbcDatabase, rest: &str, line: usize) -> Result<(), Db
         }
     }
     Ok(())
+}
+
+/// Decodes Windows-1252, which is Latin-1 except for 0x80 to 0x9F.
+fn windows_1252(input: &[u8]) -> String {
+    const FROM_0X80: [char; 32] = [
+        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8D}', 'Ž',
+        '\u{8F}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9D}',
+        'ž', 'Ÿ',
+    ];
+    input
+        .iter()
+        .map(|&byte| match byte {
+            0x80..=0x9F => FROM_0X80[usize::from(byte - 0x80)],
+            _ => char::from(byte),
+        })
+        .collect()
 }
 
 fn unquote(raw: &str) -> String {

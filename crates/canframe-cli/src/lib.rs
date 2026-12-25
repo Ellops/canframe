@@ -65,6 +65,42 @@ BO_ 300 ShortFrame: 4 ECU
     }
 
     #[test]
+    fn reads_windows_1252_utf_8_and_a_byte_order_mark() {
+        let dbc = "VERSION \"1.0\"\nBO_ 5 Msg: 8 ECU\n SG_ T : 0|8@1+ (1,0) [0|255] \"°C\" HOST\n\
+                   CM_ SG_ 5 T \"≤ 40\";\n";
+        let utf8 = dbc::DbcDatabase::parse_bytes(dbc.as_bytes()).unwrap();
+        let marked = dbc::DbcDatabase::parse_bytes(format!("\u{feff}{dbc}").as_bytes()).unwrap();
+        for db in [&utf8, &marked] {
+            assert_eq!(db.version.as_deref(), Some("1.0"));
+            assert_eq!(db.messages[0].signals[0].unit, "°C");
+        }
+        // 0xB0 is the degree sign, 0x80 the euro sign, and neither is valid UTF-8 here.
+        let mut old: Vec<u8> = Vec::new();
+        for ch in dbc.replace('≤', "€").chars() {
+            old.push(match ch {
+                '€' => 0x80,
+                other => u8::try_from(u32::from(other)).unwrap(),
+            });
+        }
+        let signal = &dbc::DbcDatabase::parse_bytes(&old).unwrap().messages[0].signals[0];
+        assert_eq!(signal.unit, "°C");
+        assert_eq!(signal.comment.as_deref(), Some("€ 40"));
+    }
+
+    #[test]
+    fn skips_the_placeholder_message_for_unused_signals() {
+        let dbc = "VERSION \"1.0\"
+BO_ 3221225472 VECTOR__INDEPENDENT_SIG_MSG: 0 Vector__XXX
+ SG_ Unused m3 : 0|8@1+ (1,0) [0|255] \"\" Vector__XXX
+BO_ 5 Msg: 8 ECU
+ SG_ Used : 0|8@1+ (1,0) [0|255] \"\" HOST
+";
+        let db = dbc::DbcDatabase::parse(dbc).unwrap();
+        assert_eq!(db.messages.len(), 1);
+        assert_eq!(db.messages[0].signals[0].name, "Used");
+    }
+
+    #[test]
     fn rejects_unknown_token_after_signal_name() {
         let dbc = r#"
 VERSION "1.0"

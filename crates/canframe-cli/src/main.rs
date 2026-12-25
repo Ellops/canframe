@@ -70,9 +70,8 @@ fn main() -> Result<()> {
 }
 
 fn load_dbc(path: &Path) -> Result<DbcDatabase> {
-    let text =
-        fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
-    DbcDatabase::parse(&text).with_context(|| format!("failed to parse {}", path.display()))
+    let bytes = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
+    DbcDatabase::parse_bytes(&bytes).with_context(|| format!("failed to parse {}", path.display()))
 }
 
 fn run_inspect(dbc_path: &Path) -> Result<()> {
