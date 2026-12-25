@@ -25,8 +25,8 @@ Zero-allocation `#![no_std]`, zero-dependency `CAN` 2.0B / `CAN-FD` signal codec
 ## Install
 
 ```bash
-cargo add canframe            # the codec, for firmware or a computer
-cargo install canframe-cli    # the `canframe` program
+cargo add --git https://github.com/Ellops/canframe canframe             # the codec, for firmware or a computer
+cargo install --git https://github.com/Ellops/canframe canframe-cli     # the `canframe` program
 ```
 
 ## CLI Examples
