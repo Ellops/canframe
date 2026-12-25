@@ -609,8 +609,16 @@ fn parse_message(rest: &str, line: usize) -> Result<DbcMessage, DbcError> {
         line,
         message: format!("invalid message ID '{id_str}'"),
     })?;
+    // Bit 31 marks an extended ID; the rest has to fit, or frames of another ID would match.
     let is_extended = (raw_val & 0x8000_0000) != 0;
-    let raw_id = raw_val & 0x1FFF_FFFF;
+    let raw_id = raw_val & 0x7FFF_FFFF;
+    let bits = if is_extended { 29 } else { 11 };
+    if raw_id >> bits != 0 && name != PLACEHOLDER {
+        return Err(DbcError::Syntax {
+            line,
+            message: format!("ID 0x{raw_id:X} of message '{name}' has more than {bits} bits"),
+        });
+    }
 
     let mut right_parts = right.split_whitespace();
     let Some(dlc_str) = right_parts.next() else {
@@ -992,8 +1000,7 @@ fn windows_1252(input: &[u8]) -> String {
 }
 
 fn unquote(raw: &str) -> String {
-    raw.strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .unwrap_or(raw)
-        .to_owned()
+    // The closing quote is missing on the first line of a comment that runs over several lines.
+    let text = raw.strip_prefix('"').unwrap_or(raw);
+    text.strip_suffix('"').unwrap_or(text).to_owned()
 }

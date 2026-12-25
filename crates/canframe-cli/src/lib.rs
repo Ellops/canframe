@@ -113,6 +113,30 @@ SIG_VALTYPE_ 5 Short_Value : 1;
     }
 
     #[test]
+    fn refuses_message_ids_that_no_frame_can_have() {
+        let parse =
+            |id: u32| dbc::DbcDatabase::parse(&format!("VERSION \"1.0\"\nBO_ {id} Msg: 8 E\n"));
+        assert!(parse(0x7FF).is_ok());
+        assert!(parse(0x9FFF_FFFF).is_ok());
+        // Cut to 11 bits, the first one would match frames with the ID 0.
+        assert_eq!(
+            parse(0x1063_0000).unwrap_err().to_string(),
+            "line 2: ID 0x10630000 of message 'Msg' has more than 11 bits"
+        );
+        assert_eq!(
+            parse(0xA000_0000).unwrap_err().to_string(),
+            "line 2: ID 0x20000000 of message 'Msg' has more than 29 bits"
+        );
+    }
+
+    #[test]
+    fn a_comment_over_several_lines_keeps_its_first_line() {
+        let dbc = "BO_ 5 Msg: 8 ECU\nCM_ BO_ 5 \"First line\nsecond line\";\n";
+        let db = dbc::DbcDatabase::parse(dbc).unwrap();
+        assert_eq!(db.messages[0].comment.as_deref(), Some("First line"));
+    }
+
+    #[test]
     fn skips_the_placeholder_message_for_unused_signals() {
         let dbc = "VERSION \"1.0\"
 BO_ 3221225472 VECTOR__INDEPENDENT_SIG_MSG: 0 Vector__XXX
