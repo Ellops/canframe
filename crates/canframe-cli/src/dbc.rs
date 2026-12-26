@@ -1,6 +1,8 @@
 //! Pure-Rust Vector `DBC` parser supporting `VERSION`, `BO_`, `SG_`, `CM_`, `SIG_VALTYPE_`,
 //! `SG_MUL_VAL_` and the long names in `BA_`, with overlap validation.
 
+use std::collections::HashMap;
+
 use canframe::{bit_position, unpack_raw, ByteOrder, CanId, SignalSpec, ValueType};
 use serde::Serialize;
 use thiserror::Error;
@@ -116,19 +118,14 @@ impl DbcDatabase {
             }
         }
         // Last, because all other records use the short names.
-        for long_name in long_names {
-            db.apply_long_name(long_name);
-        }
+        db.apply_long_names(long_names);
         db.validate_geometry()?;
         Ok(db)
     }
 
-    /// The message that other records mean by `id`, as the file writes it: bit 31 marks an extended
-    /// ID.
+    /// The message that other records mean by `id`.
     fn message_mut(&mut self, id: u32) -> Option<&mut DbcMessage> {
-        self.messages
-            .iter_mut()
-            .find(|m| m.raw_id | (u32::from(m.is_extended) << 31) == id)
+        self.messages.iter_mut().find(|m| m.id_in_file() == id)
     }
 
     /// Comments, like all other records, are ignored if they are about something that does not
@@ -173,21 +170,27 @@ impl DbcDatabase {
         Ok(())
     }
 
-    fn apply_long_name(&mut self, entry: LongName) {
-        let Some(msg) = self.message_mut(entry.id) else {
-            return;
-        };
-        let Some(short) = entry.signal else {
-            msg.name = entry.name;
-            return;
-        };
-        for sig in &mut msg.signals {
-            if sig.name == short {
-                sig.name.clone_from(&entry.name);
+    /// Renames everything in one go, because the long name of one signal can be the short name of
+    /// another.
+    fn apply_long_names(&mut self, entries: Vec<LongName>) {
+        let long_names: HashMap<(u32, Option<String>), String> = entries
+            .into_iter()
+            .map(|entry| ((entry.id, entry.signal), entry.name))
+            .collect();
+        for msg in &mut self.messages {
+            let id = msg.id_in_file();
+            if let Some(long) = long_names.get(&(id, None)) {
+                msg.name.clone_from(long);
             }
-            if let Some(multiplexing) = &mut sig.multiplexing {
-                if multiplexing.selector == short {
-                    multiplexing.selector.clone_from(&entry.name);
+            let rename = |name: &mut String| {
+                if let Some(long) = long_names.get(&(id, Some(name.clone()))) {
+                    name.clone_from(long);
+                }
+            };
+            for sig in &mut msg.signals {
+                rename(&mut sig.name);
+                if let Some(multiplexing) = &mut sig.multiplexing {
+                    rename(&mut multiplexing.selector);
                 }
             }
         }
@@ -330,6 +333,11 @@ impl DbcMessage {
             #[allow(clippy::cast_possible_truncation)]
             CanId::Standard(self.raw_id as u16)
         }
+    }
+
+    /// The ID as the file writes it: bit 31 marks an extended one.
+    fn id_in_file(&self) -> u32 {
+        self.raw_id | (u32::from(self.is_extended) << 31)
     }
 
     /// Looks up a signal by name.

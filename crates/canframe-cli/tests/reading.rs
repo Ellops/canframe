@@ -176,6 +176,18 @@ fn a_missing_quote_is_found_and_swallows_no_message() {
 }
 
 #[test]
+fn a_long_name_may_be_the_short_name_of_another_signal() {
+    let names = "BA_ \"SystemSignalLongSymbol\" SG_ 256 Speed \"Mode\";
+BA_ \"SystemSignalLongSymbol\" SG_ 256 Mode \"Page\";\n";
+    let db = DbcDatabase::parse(&format!("{PLAIN}{names}")).unwrap();
+    let signals = &db.messages[0].signals;
+    let names: Vec<&str> = signals.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["Page", "Mode", "The_Load"]);
+    let selectors = signals.iter().filter_map(|s| s.multiplexing.as_ref());
+    assert!(selectors.map(|m| m.selector.as_str()).eq(["Page", "Page"]));
+}
+
+#[test]
 fn names_may_start_with_a_digit() {
     let dbc = PLAIN.replace("First", "2017_1").replace("Speed", "5_SEC");
     let db = DbcDatabase::parse(&dbc).unwrap();
