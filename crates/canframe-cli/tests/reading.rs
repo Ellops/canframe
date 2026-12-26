@@ -188,6 +188,27 @@ BA_ \"SystemSignalLongSymbol\" SG_ 256 Mode \"Page\";\n";
 }
 
 #[test]
+fn refuses_two_signals_or_messages_that_it_could_not_tell_apart() {
+    assert_eq!(
+        error(&PLAIN.replace("SG_ Load m1", "SG_ Mode m1")),
+        "message 'First' has two signals with the name 'Mode'"
+    );
+    // The names count that are shown in the end.
+    let long = "BA_ \"SystemSignalLongSymbol\" SG_ 256 Speed \"The_Load\";\n";
+    assert_eq!(
+        error(&format!("{PLAIN}{long}")),
+        "message 'First' has two signals with the name 'The_Load'"
+    );
+    assert_eq!(
+        error(&PLAIN.replace("BO_ 2147483905", "BO_ 256")),
+        "messages 'First' and 'Second' have the same ID 0x100"
+    );
+    // An extended ID is another one.
+    let dbc = PLAIN.replace("BO_ 2147483905", "BO_ 2147483904");
+    assert_eq!(DbcDatabase::parse(&dbc).unwrap().messages.len(), 2);
+}
+
+#[test]
 fn names_may_start_with_a_digit() {
     let dbc = PLAIN.replace("First", "2017_1").replace("Speed", "5_SEC");
     let db = DbcDatabase::parse(&dbc).unwrap();

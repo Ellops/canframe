@@ -1,7 +1,7 @@
 //! Pure-Rust Vector `DBC` parser supporting `VERSION`, `BO_`, `SG_`, `CM_`, `SIG_VALTYPE_`,
 //! `SG_MUL_VAL_` and the long names in `BA_`, with overlap validation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use canframe::{bit_position, unpack_raw, ByteOrder, CanId, SignalSpec, ValueType};
 use serde::Serialize;
@@ -119,6 +119,7 @@ impl DbcDatabase {
         }
         // Last, because all other records use the short names.
         db.apply_long_names(long_names);
+        db.validate_names()?;
         db.validate_geometry()?;
         Ok(db)
     }
@@ -254,6 +255,29 @@ impl DbcDatabase {
             signal: signals[page.signal].name.clone(),
             reason: reason.to_owned(),
         })
+    }
+
+    /// Nobody could tell which of two messages with one ID a frame belongs to, and a decoded frame
+    /// has room for one value per name.
+    fn validate_names(&self) -> Result<(), DbcError> {
+        let mut by_id: HashMap<u32, &DbcMessage> = HashMap::new();
+        for msg in &self.messages {
+            if let Some(first) = by_id.insert(msg.id_in_file(), msg) {
+                return Err(DbcError::DuplicateId {
+                    id: msg.raw_id,
+                    first: first.name.clone(),
+                    second: msg.name.clone(),
+                });
+            }
+            let mut names = HashSet::new();
+            if let Some(sig) = msg.signals.iter().find(|s| !names.insert(&s.name)) {
+                return Err(DbcError::DuplicateSignal {
+                    message: msg.name.clone(),
+                    signal: sig.name.clone(),
+                });
+            }
+        }
+        Ok(())
     }
 
     fn validate_geometry(&self) -> Result<(), DbcError> {
@@ -567,6 +591,14 @@ pub enum DbcError {
         length: u8,
         expected: u8,
     },
+    #[error("messages '{first}' and '{second}' have the same ID 0x{id:X}")]
+    DuplicateId {
+        id: u32,
+        first: String,
+        second: String,
+    },
+    #[error("message '{message}' has two signals with the name '{signal}'")]
+    DuplicateSignal { message: String, signal: String },
     #[error("message '{message}' has invalid length {dlc} (max 64)")]
     InvalidDlc { message: String, dlc: u8 },
     #[error("signal '{message}.{signal}' has invalid bit length {length} (expected 1..=64)")]
