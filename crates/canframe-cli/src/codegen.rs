@@ -26,15 +26,11 @@ pub fn generate_rust(db: &DbcDatabase) -> String {
 
     for msg in &db.messages {
         let struct_name = escape_keyword(to_pascal_case(&msg.name));
-        if let Some(comment) = &msg.comment {
-            let _ = writeln!(out, "/// {comment}");
-        }
+        write_comment(&mut out, "", msg.comment.as_deref());
         let _ = writeln!(out, "#[derive(Debug, Clone, Copy, PartialEq)]");
         let _ = writeln!(out, "pub struct {struct_name} {{");
         for sig in &msg.signals {
-            if let Some(comment) = &sig.comment {
-                let _ = writeln!(out, "    /// {comment}");
-            }
+            write_comment(&mut out, "    ", sig.comment.as_deref());
             let field = escape_keyword(to_snake_case(&sig.name));
             let kind = match sig.multiplexing {
                 Some(_) => "Option<f64>",
@@ -85,6 +81,15 @@ pub fn generate_rust(db: &DbcDatabase) -> String {
     }
 
     out
+}
+
+/// Without the spaces at the start of its lines, which could turn them into example code that
+/// `cargo test` compiles.
+fn write_comment(out: &mut String, indent: &str, comment: Option<&str>) {
+    for line in comment.unwrap_or_default().trim().lines() {
+        let line = format!("/// {}", line.trim());
+        let _ = writeln!(out, "{indent}{}", line.trim_end());
+    }
 }
 
 fn write_decode(out: &mut String, msg: &DbcMessage) {

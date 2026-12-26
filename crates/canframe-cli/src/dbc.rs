@@ -5,6 +5,8 @@ use canframe::{bit_position, unpack_raw, ByteOrder, CanId, SignalSpec, ValueType
 use serde::Serialize;
 use thiserror::Error;
 
+use crate::reader::Reader;
+
 /// The message that Vector's tools add for signals that belong to no message. It has no length and
 /// is never sent.
 const PLACEHOLDER: &str = "VECTOR__INDEPENDENT_SIG_MSG";
@@ -40,74 +42,59 @@ impl DbcDatabase {
     /// Returns [`DbcError`] with 1-indexed line number on syntax or geometry errors.
     pub fn parse(input: &str) -> Result<Self, DbcError> {
         let mut db = Self::default();
-        let mut current_msg_idx: Option<usize> = None;
         let mut in_placeholder = false;
-        let mut value_types: Vec<ValueTypeEntry> = Vec::new();
         let mut pages: Vec<PageEntry> = Vec::new();
+        let mut comments: Vec<Comment> = Vec::new();
+        let mut value_types: Vec<ValueTypeEntry> = Vec::new();
         let mut selections: Vec<SelectionEntry> = Vec::new();
         let mut long_names: Vec<LongName> = Vec::new();
 
-        let input = input.trim_start_matches('\u{feff}');
-        for (zero_idx, raw_line) in input.lines().enumerate() {
-            let line_no = zero_idx + 1;
-            let line = raw_line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            if let Some(rest) = line.strip_prefix("VERSION ") {
-                db.version = Some(unquote(rest.trim()));
-                continue;
-            }
-            if let Some(rest) = line.strip_prefix("BO_ ") {
-                let msg = parse_message(rest.trim(), line_no)?;
-                in_placeholder = msg.name == PLACEHOLDER;
-                if in_placeholder {
-                    continue;
+        let mut reader = Reader::new(input);
+        while let Some(keyword) = reader.next_record()? {
+            match keyword {
+                "VERSION" => db.version = reader.read_or_skip(|r| r.text("a quoted version"))?,
+                "NS_" => reader.skip_new_symbols(),
+                "BS_" => reader.skip_bit_timing(),
+                "BU_" => reader.skip_nodes(),
+                "BO_" => {
+                    let msg = read_message(&mut reader)?;
+                    in_placeholder = msg.name == PLACEHOLDER;
+                    if !in_placeholder {
+                        db.messages.push(msg);
+                    }
                 }
-                db.messages.push(msg);
-                current_msg_idx = Some(db.messages.len() - 1);
-                continue;
-            }
-            if let Some(rest) = line.strip_prefix("SG_ ") {
-                if in_placeholder {
-                    continue;
+                "SG_" => {
+                    let (signal, page) = read_signal(&mut reader)?;
+                    if in_placeholder {
+                        continue;
+                    }
+                    let message = db.messages.len().wrapping_sub(1);
+                    let Some(msg) = db.messages.last_mut() else {
+                        let message = "SG_ appeared before any BO_ message definition";
+                        return Err(reader.error(message.to_owned()));
+                    };
+                    if let Some(value) = page {
+                        pages.push(PageEntry {
+                            line: reader.record_line(),
+                            message,
+                            signal: msg.signals.len(),
+                            value,
+                        });
+                    }
+                    msg.signals.push(signal);
                 }
-                let Some(idx) = current_msg_idx else {
-                    return Err(DbcError::Syntax {
-                        line: line_no,
-                        message: "SG_ appeared before any BO_ message definition".to_owned(),
-                    });
-                };
-                let (signal, page) = parse_signal(rest.trim(), line_no)?;
-                if let Some(value) = page {
-                    pages.push(PageEntry {
-                        line: line_no,
-                        message: idx,
-                        signal: db.messages[idx].signals.len(),
-                        value,
-                    });
-                }
-                db.messages[idx].signals.push(signal);
-                continue;
-            }
-            if let Some(rest) = line.strip_prefix("CM_ ") {
-                apply_comment(&mut db, rest.trim(), line_no)?;
-                continue;
-            }
-            // The bare keywords in the `NS_` list have no trailing space and are skipped.
-            if let Some(rest) = line.strip_prefix("SIG_VALTYPE_ ") {
-                value_types.push(parse_value_type(rest, line_no)?);
-                continue;
-            }
-            if let Some(rest) = line.strip_prefix("SG_MUL_VAL_ ") {
-                selections.push(parse_selection(rest, line_no)?);
-                continue;
-            }
-            if let Some(rest) = line.strip_prefix("BA_ ") {
-                long_names.extend(parse_long_name(rest));
+                "CM_" => comments.extend(reader.read_or_skip(read_comment)?.flatten()),
+                "SIG_VALTYPE_" => value_types.push(read_value_type(&mut reader)?),
+                "SG_MUL_VAL_" => selections.push(read_selection(&mut reader)?),
+                "BA_" => long_names.extend(reader.read_or_skip(read_long_name)?.flatten()),
+                // The others don't change how a frame is decoded.
+                _ => reader.skip_record()?,
             }
         }
 
+        for comment in comments {
+            db.apply_comment(comment);
+        }
         for value_type in &value_types {
             db.apply_value_type(value_type)?;
         }
@@ -136,14 +123,33 @@ impl DbcDatabase {
         Ok(db)
     }
 
+    /// The message that other records mean by `id`, as the file writes it: bit 31 marks an extended
+    /// ID.
+    fn message_mut(&mut self, id: u32) -> Option<&mut DbcMessage> {
+        self.messages
+            .iter_mut()
+            .find(|m| m.raw_id | (u32::from(m.is_extended) << 31) == id)
+    }
+
+    /// Comments, like all other records, are ignored if they are about something that does not
+    /// exist.
+    fn apply_comment(&mut self, entry: Comment) {
+        let Some(msg) = self.message_mut(entry.id) else {
+            return;
+        };
+        let Some(name) = entry.signal else {
+            msg.comment = Some(entry.text);
+            return;
+        };
+        if let Some(sig) = msg.signals.iter_mut().find(|s| s.name == name) {
+            sig.comment = Some(entry.text);
+        }
+    }
+
     /// Marks a signal as `float` / `double`. Entries naming a signal that does not exist are
     /// ignored: they cannot change how any frame decodes.
     fn apply_value_type(&mut self, entry: &ValueTypeEntry) -> Result<(), DbcError> {
-        let Some(msg) = self
-            .messages
-            .iter_mut()
-            .find(|m| m.raw_id == entry.raw_id && m.is_extended == entry.is_extended)
-        else {
+        let Some(msg) = self.message_mut(entry.id) else {
             return Ok(());
         };
         let Some(sig) = msg.signals.iter_mut().find(|s| s.name == entry.signal) else {
@@ -168,11 +174,7 @@ impl DbcDatabase {
     }
 
     fn apply_long_name(&mut self, entry: LongName) {
-        let Some(msg) = self
-            .messages
-            .iter_mut()
-            .find(|m| m.raw_id == entry.raw_id && m.is_extended == entry.is_extended)
-        else {
+        let Some(msg) = self.message_mut(entry.id) else {
             return;
         };
         let Some(short) = entry.signal else {
@@ -194,11 +196,7 @@ impl DbcDatabase {
     /// Applies one `SG_MUL_VAL_` record, which names the selector of a signal and all values that
     /// select it. Records about a signal that does not exist are ignored.
     fn apply_selection(&mut self, entry: SelectionEntry) -> Result<(), DbcError> {
-        let Some(msg) = self
-            .messages
-            .iter_mut()
-            .find(|m| m.raw_id == entry.raw_id && m.is_extended == entry.is_extended)
-        else {
+        let Some(msg) = self.message_mut(entry.id) else {
             return Ok(());
         };
         let Some(at) = msg.signals.iter().position(|s| s.name == entry.signal) else {
@@ -495,11 +493,17 @@ pub enum DbcValueType {
     Float64,
 }
 
-/// One `SIG_VALTYPE_ <message id> <signal> : <0|1|2>;` line, applied after all signals are read.
+/// A `CM_` record about the message with this ID, or about one of its signals.
+struct Comment {
+    id: u32,
+    signal: Option<String>,
+    text: String,
+}
+
+/// One `SIG_VALTYPE_ <message id> <signal> : <0|1|2>;` record, applied after all signals are read.
 struct ValueTypeEntry {
     line: usize,
-    raw_id: u32,
-    is_extended: bool,
+    id: u32,
     signal: String,
     kind: ValueTypeKind,
 }
@@ -512,11 +516,10 @@ struct PageEntry {
     value: u64,
 }
 
-/// One `SG_MUL_VAL_ <message id> <signal> <selector> <first>-<last>, ...;` line.
+/// One `SG_MUL_VAL_ <message id> <signal> <selector> <first>-<last>, ...;` record.
 struct SelectionEntry {
     line: usize,
-    raw_id: u32,
-    is_extended: bool,
+    id: u32,
     signal: String,
     multiplexing: Multiplexing,
 }
@@ -524,8 +527,7 @@ struct SelectionEntry {
 /// The full name of a message, or of the signal with the short name `signal`. `BO_` and `SG_` hold
 /// 32 characters at most.
 struct LongName {
-    raw_id: u32,
-    is_extended: bool,
+    id: u32,
     signal: Option<String>,
     name: String,
 }
@@ -584,128 +586,98 @@ pub enum DbcError {
     },
 }
 
-fn parse_message(rest: &str, line: usize) -> Result<DbcMessage, DbcError> {
-    // Format: <id> <name>: <dlc> <transmitter>
-    let Some((left, right)) = rest.split_once(':') else {
-        return Err(DbcError::Syntax {
-            line,
-            message: "expected ':' after message name in BO_".to_owned(),
-        });
-    };
-    let mut left_parts = left.split_whitespace();
-    let Some(id_str) = left_parts.next() else {
-        return Err(DbcError::Syntax {
-            line,
-            message: "missing message ID in BO_".to_owned(),
-        });
-    };
-    let Some(name) = left_parts.next() else {
-        return Err(DbcError::Syntax {
-            line,
-            message: "missing message name in BO_".to_owned(),
-        });
-    };
-    let raw_val: u32 = id_str.parse().map_err(|_| DbcError::Syntax {
-        line,
-        message: format!("invalid message ID '{id_str}'"),
-    })?;
+/// Reads `<id> <name> : <length> <transmitter>`.
+fn read_message(reader: &mut Reader) -> Result<DbcMessage, DbcError> {
+    let id: u32 = reader.integer("a message ID")?;
+    let name = reader.name("a message name")?;
     // Bit 31 marks an extended ID; the rest has to fit, or frames of another ID would match.
-    let is_extended = (raw_val & 0x8000_0000) != 0;
-    let raw_id = raw_val & 0x7FFF_FFFF;
+    let is_extended = (id & 0x8000_0000) != 0;
+    let raw_id = id & 0x7FFF_FFFF;
     let bits = if is_extended { 29 } else { 11 };
     if raw_id >> bits != 0 && name != PLACEHOLDER {
-        return Err(DbcError::Syntax {
-            line,
-            message: format!("ID 0x{raw_id:X} of message '{name}' has more than {bits} bits"),
-        });
+        return Err(reader.error(format!(
+            "ID 0x{raw_id:X} of message '{name}' has more than {bits} bits"
+        )));
     }
-
-    let mut right_parts = right.split_whitespace();
-    let Some(dlc_str) = right_parts.next() else {
-        return Err(DbcError::Syntax {
-            line,
-            message: "missing message length in BO_".to_owned(),
-        });
+    reader.expect(':')?;
+    let dlc = reader.integer("a message length")?;
+    let transmitter = if reader.at_keyword() || reader.next_word().is_empty() {
+        "Vector__XXX"
+    } else {
+        reader.word()
     };
-    let dlc: u8 = dlc_str.parse().map_err(|_| DbcError::Syntax {
-        line,
-        message: format!("invalid message length '{dlc_str}'"),
-    })?;
-    let transmitter = right_parts.next().unwrap_or("Vector__XXX").to_owned();
 
     Ok(DbcMessage {
         raw_id,
         is_extended,
         name: name.to_owned(),
         dlc,
-        transmitter,
+        transmitter: transmitter.to_owned(),
         comment: None,
         signals: Vec::new(),
     })
 }
 
-/// Parses a signal and, if it is marked `m<N>`, the selector value N.
-fn parse_signal(rest: &str, line: usize) -> Result<(DbcSignal, Option<u64>), DbcError> {
-    // Format: <name> [M|m<N>|m<N>M] : <start>|<len>@<order><sign> (<factor>,<offset>) [<min>|<max>] "<unit>" <receivers>
-    let Some((name_part, tail)) = rest.split_once(':') else {
-        return Err(DbcError::Syntax {
-            line,
-            message: "expected ':' in SG_ definition".to_owned(),
-        });
+/// Reads a signal and, if it is marked `m<N>`, the selector value N:
+/// `<name> [M|m<N>|m<N>M] : <start>|<length>@<order><sign> (<factor>,<offset>) [<min>|<max>]
+/// "<unit>" <receiver>,<receiver>`.
+fn read_signal(reader: &mut Reader) -> Result<(DbcSignal, Option<u64>), DbcError> {
+    let name = reader.name("a signal name")?;
+    let mark = reader.next_word();
+    let (is_selector, page) = if mark.is_empty() {
+        (false, None)
+    } else {
+        let Some(meaning) = parse_multiplex_indicator(mark) else {
+            return Err(reader.error(format!(
+                "unexpected '{mark}' after signal name '{name}' in SG_"
+            )));
+        };
+        reader.word();
+        meaning
     };
-    let mut name_parts = name_part.split_whitespace();
-    let Some(name) = name_parts.next() else {
-        return Err(DbcError::Syntax {
-            line,
-            message: "missing signal name in SG_".to_owned(),
-        });
-    };
-    let indicator = name_parts.next();
-    let parsed = indicator.map_or(Some((false, None)), parse_multiplex_indicator);
-    let (Some((is_selector, page)), None) = (parsed, name_parts.next()) else {
-        return Err(DbcError::Syntax {
-            line,
-            message: format!(
-                "unexpected '{}' after signal name '{name}' in SG_",
-                name_part.trim()[name.len()..].trim()
-            ),
-        });
-    };
-    let tail = tail.trim();
-    let mut parts = tail.split_whitespace();
-    let Some(bit_spec) = parts.next() else {
-        return Err(DbcError::Syntax {
-            line,
-            message: "missing bit specification in SG_".to_owned(),
-        });
-    };
-    let (start_bit, length, byte_order, value_type) = parse_bit_spec(bit_spec, line)?;
+    reader.expect(':')?;
 
-    let Some(scale_tok) = parts.next() else {
-        return Err(DbcError::Syntax {
-            line,
-            message: "missing (factor,offset) tuple in SG_".to_owned(),
-        });
+    let start_bit = reader.integer("a start bit")?;
+    reader.expect('|')?;
+    let length = reader.integer("a signal length")?;
+    reader.expect('@')?;
+    let byte_order = if reader.take('1') {
+        DbcByteOrder::Intel
+    } else if reader.take('0') {
+        DbcByteOrder::Motorola
+    } else {
+        return Err(reader.unexpected("the byte order 0 or 1"));
     };
-    let (factor, offset) = parse_pair(scale_tok, '(', ')', ',', line, "factor,offset")?;
-
-    let Some(range_tok) = parts.next() else {
-        return Err(DbcError::Syntax {
-            line,
-            message: "missing [min|max] tuple in SG_".to_owned(),
-        });
+    let value_type = if reader.take('+') {
+        DbcValueType::Unsigned
+    } else if reader.take('-') {
+        DbcValueType::Signed
+    } else {
+        return Err(reader.unexpected("the sign + or -"));
     };
-    let (min, max) = parse_pair(range_tok, '[', ']', '|', line, "min|max")?;
 
-    // Reconstruct remainder to parse quoted unit cleanly even when empty or containing spaces.
-    let remainder = parts.collect::<Vec<_>>().join(" ");
-    let (unit, receivers_raw) = parse_quoted_prefix(&remainder, line)?;
-    let receivers: Vec<String> = receivers_raw
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect();
+    reader.expect('(')?;
+    let factor = reader.decimal("a factor")?;
+    reader.expect(',')?;
+    let offset = reader.decimal("an offset")?;
+    reader.expect(')')?;
+    if !factor.is_finite() || !offset.is_finite() {
+        return Err(reader.error(format!("factor or offset of '{name}' is too large")));
+    }
+    reader.expect('[')?;
+    let min = reader.decimal("a minimum")?;
+    reader.expect('|')?;
+    let max = reader.decimal("a maximum")?;
+    reader.expect(']')?;
+
+    let unit = reader.text("a quoted unit")?;
+    let mut receivers = Vec::new();
+    while !reader.at_keyword() && !reader.next_word().is_empty() {
+        receivers.push(reader.word().to_owned());
+        if !reader.take(',') {
+            break;
+        }
+    }
 
     let signal = DbcSignal {
         name: name.to_owned(),
@@ -715,8 +687,9 @@ fn parse_signal(rest: &str, line: usize) -> Result<(DbcSignal, Option<u64>), Dbc
         value_type,
         factor,
         offset,
-        min,
-        max,
+        // `double.MaxValue`, as .NET programs write it, is rounded up and would become infinite.
+        min: min.clamp(f64::MIN, f64::MAX),
+        max: max.clamp(f64::MIN, f64::MAX),
         unit,
         receivers,
         comment: None,
@@ -743,244 +716,94 @@ fn parse_multiplex_indicator(token: &str) -> Option<(bool, Option<u64>)> {
     Some((is_selector, Some(digits.parse().ok()?)))
 }
 
-fn parse_bit_spec(
-    spec: &str,
-    line: usize,
-) -> Result<(u16, u8, DbcByteOrder, DbcValueType), DbcError> {
-    let Some((start_str, after_pipe)) = spec.split_once('|') else {
-        return Err(DbcError::Syntax {
-            line,
-            message: format!("invalid bit spec '{spec}' (expected start|len@order±)"),
-        });
-    };
-    let Some((len_str, order_sign)) = after_pipe.split_once('@') else {
-        return Err(DbcError::Syntax {
-            line,
-            message: format!("missing '@' in bit spec '{spec}'"),
-        });
-    };
-    let start_bit: u16 = start_str.parse().map_err(|_| DbcError::Syntax {
-        line,
-        message: format!("invalid start bit '{start_str}'"),
-    })?;
-    let length: u8 = len_str.parse().map_err(|_| DbcError::Syntax {
-        line,
-        message: format!("invalid signal length '{len_str}'"),
-    })?;
-    let mut chars = order_sign.chars();
-    let byte_order = match chars.next() {
-        Some('1') => DbcByteOrder::Intel,
-        Some('0') => DbcByteOrder::Motorola,
-        _ => {
-            return Err(DbcError::Syntax {
-                line,
-                message: format!("invalid byte order in '{spec}' (expected 0 or 1)"),
-            })
-        }
-    };
-    let value_type = match chars.next() {
-        Some('+') => DbcValueType::Unsigned,
-        Some('-') => DbcValueType::Signed,
-        _ => {
-            return Err(DbcError::Syntax {
-                line,
-                message: format!("invalid sign indicator in '{spec}' (expected + or -)"),
-            })
-        }
-    };
-    Ok((start_bit, length, byte_order, value_type))
-}
-
-fn parse_pair(
-    token: &str,
-    open: char,
-    close: char,
-    sep: char,
-    line: usize,
-    label: &str,
-) -> Result<(f64, f64), DbcError> {
-    let inner = token
-        .strip_prefix(open)
-        .and_then(|s| s.strip_suffix(close))
-        .ok_or_else(|| DbcError::Syntax {
-            line,
-            message: format!("invalid {label} token '{token}'"),
-        })?;
-    let (a, b) = inner.split_once(sep).ok_or_else(|| DbcError::Syntax {
-        line,
-        message: format!("expected '{sep}' in {label} token '{token}'"),
-    })?;
-    let first: f64 = a.trim().parse().map_err(|_| DbcError::Syntax {
-        line,
-        message: format!("invalid float '{a}' in {label}"),
-    })?;
-    let second: f64 = b.trim().parse().map_err(|_| DbcError::Syntax {
-        line,
-        message: format!("invalid float '{b}' in {label}"),
-    })?;
-    Ok((first, second))
-}
-
-fn parse_quoted_prefix(s: &str, line: usize) -> Result<(String, &str), DbcError> {
-    let trimmed = s.trim();
-    if let Some(after_open) = trimmed.strip_prefix('"') {
-        let Some(end_quote) = after_open.find('"') else {
-            return Err(DbcError::Syntax {
-                line,
-                message: "unterminated quoted unit string in SG_".to_owned(),
-            });
-        };
-        let unit = after_open[..end_quote].to_owned();
-        let rest = after_open[end_quote + 1..].trim();
-        Ok((unit, rest))
-    } else {
-        Err(DbcError::Syntax {
-            line,
-            message: "expected quoted unit string in SG_".to_owned(),
-        })
+/// Reads what a comment or an attribute is about: `BO_ <id>` or `SG_ <id> <signal>`. `None` for a
+/// node, an environment variable and the whole file.
+fn read_target(reader: &mut Reader) -> Result<Option<(u32, Option<String>)>, DbcError> {
+    let keyword = reader.next_word();
+    if !["BO_", "SG_", "BU_", "EV_"].contains(&keyword) {
+        return Ok(None);
     }
+    reader.word();
+    if keyword == "BU_" || keyword == "EV_" {
+        reader.name("a name")?;
+        return Ok(None);
+    }
+    let id = reader.integer("a message ID")?;
+    let signal = if keyword == "SG_" {
+        Some(reader.name("a signal name")?.to_owned())
+    } else {
+        None
+    };
+    Ok(Some((id, signal)))
 }
 
-fn parse_value_type(rest: &str, line: usize) -> Result<ValueTypeEntry, DbcError> {
+/// Reads `[<target>] "<text>";`. `None` if the comment is not about a message or a signal.
+fn read_comment(reader: &mut Reader) -> Result<Option<Comment>, DbcError> {
+    let target = read_target(reader)?;
+    let text = reader.text("a quoted comment")?;
+    reader.end_record()?;
+    Ok(target.map(|(id, signal)| Comment { id, signal, text }))
+}
+
+fn read_value_type(reader: &mut Reader) -> Result<ValueTypeEntry, DbcError> {
+    let id = reader.integer("a message ID")?;
+    let signal = reader.name("a signal name")?.to_owned();
     // Tools write `1024 Signal1 : 1;`; the DBC grammar itself has no colon, so accept both.
-    let body = rest.trim().trim_end_matches(';').replace(':', " ");
-    let tokens: Vec<&str> = body.split_whitespace().collect();
-    let &[id_str, signal, kind_str] = tokens.as_slice() else {
-        return Err(DbcError::Syntax {
-            line,
-            message: "expected 'SIG_VALTYPE_ <message id> <signal> : <0|1|2>;'".to_owned(),
-        });
-    };
-    let raw_val: u32 = id_str.parse().map_err(|_| DbcError::Syntax {
-        line,
-        message: format!("invalid SIG_VALTYPE_ message ID '{id_str}'"),
-    })?;
-    let kind = match kind_str {
+    reader.take(':');
+    let kind = match reader.next_word() {
         "0" => ValueTypeKind::Integer,
         "1" => ValueTypeKind::Float32,
         "2" => ValueTypeKind::Float64,
-        other => {
-            return Err(DbcError::Syntax {
-                line,
-                message: format!(
-                    "unknown SIG_VALTYPE_ type '{other}' for '{signal}' (expected 0, 1 or 2)"
-                ),
-            })
-        }
+        _ => return Err(reader.unexpected("the type 0, 1 or 2")),
     };
+    reader.word();
+    reader.end_record()?;
     Ok(ValueTypeEntry {
-        line,
-        raw_id: raw_val & 0x1FFF_FFFF,
-        is_extended: (raw_val & 0x8000_0000) != 0,
-        signal: signal.to_owned(),
+        line: reader.record_line(),
+        id,
+        signal,
         kind,
     })
 }
 
-fn parse_selection(rest: &str, line: usize) -> Result<SelectionEntry, DbcError> {
-    // Format: <message id> <signal> <selector> <first>-<last>, <first>-<last>, ...;
-    let parsed = (|| {
-        let (id, rest) = rest.trim().split_once(' ')?;
-        let (signal, rest) = rest.trim_start().split_once(' ')?;
-        let (selector, rest) = rest.trim_start().split_once(' ')?;
-        let raw_val: u32 = id.parse().ok()?;
-        let ranges = rest
-            .trim_end_matches(|c: char| c == ';' || c.is_whitespace())
-            .split(',')
-            .map(|range| {
-                let (first, last) = range.split_once('-')?;
-                let range: (u64, u64) = (first.trim().parse().ok()?, last.trim().parse().ok()?);
-                (range.0 <= range.1).then_some(range)
-            })
-            .collect::<Option<Vec<_>>>()?;
-        Some(SelectionEntry {
-            line,
-            raw_id: raw_val & 0x1FFF_FFFF,
-            is_extended: (raw_val & 0x8000_0000) != 0,
-            signal: signal.to_owned(),
-            multiplexing: Multiplexing {
-                selector: selector.to_owned(),
-                ranges,
-            },
-        })
-    })();
-    parsed.ok_or_else(|| DbcError::Syntax {
-        line,
-        message: "expected 'SG_MUL_VAL_ <message id> <signal> <selector> <first>-<last>, ...;'"
-            .to_owned(),
-    })
-}
-
-/// Reads the two `BA_` attributes that hold long names. All others give `None`.
-fn parse_long_name(rest: &str) -> Option<LongName> {
-    let rest = rest.trim();
-    let (signal_name, rest) = if let Some(rest) = rest.strip_prefix("\"SystemMessageLongSymbol\"") {
-        (false, rest.trim_start().strip_prefix("BO_ ")?)
-    } else {
-        let rest = rest.strip_prefix("\"SystemSignalLongSymbol\"")?;
-        (true, rest.trim_start().strip_prefix("SG_ ")?)
-    };
-    let (id, mut rest) = rest.trim_start().split_once(' ')?;
-    let raw_val: u32 = id.parse().ok()?;
-    let mut signal = None;
-    if signal_name {
-        let (short, after) = rest.trim_start().split_once(' ')?;
-        signal = Some(short.to_owned());
-        rest = after;
+fn read_selection(reader: &mut Reader) -> Result<SelectionEntry, DbcError> {
+    let id = reader.integer("a message ID")?;
+    let signal = reader.name("a signal name")?.to_owned();
+    let selector = reader.name("the name of its selector")?.to_owned();
+    let mut ranges = vec![reader.range()?];
+    while reader.take(',') {
+        ranges.push(reader.range()?);
     }
-    let name = unquote(rest.trim().trim_end_matches(';').trim_end());
-    (!name.is_empty()).then_some(LongName {
-        raw_id: raw_val & 0x1FFF_FFFF,
-        is_extended: (raw_val & 0x8000_0000) != 0,
+    reader.end_record()?;
+    Ok(SelectionEntry {
+        line: reader.record_line(),
+        id,
         signal,
-        name,
+        multiplexing: Multiplexing { selector, ranges },
     })
 }
 
-fn apply_comment(db: &mut DbcDatabase, rest: &str, line: usize) -> Result<(), DbcError> {
-    if let Some(after_bo) = rest.strip_prefix("BO_ ") {
-        let Some((id_str, comment_raw)) = after_bo.split_once(' ') else {
-            return Ok(());
-        };
-        let raw_val: u32 = id_str.parse().map_err(|_| DbcError::Syntax {
-            line,
-            message: format!("invalid CM_ BO_ ID '{id_str}'"),
-        })?;
-        let raw_id = raw_val & 0x1FFF_FFFF;
-        let is_ext = (raw_val & 0x8000_0000) != 0;
-        let text = unquote(comment_raw.trim().trim_end_matches(';').trim());
-        if let Some(msg) = db
-            .messages
-            .iter_mut()
-            .find(|m| m.raw_id == raw_id && m.is_extended == is_ext)
-        {
-            msg.comment = Some(text);
-        }
-    } else if let Some(after_sg) = rest.strip_prefix("SG_ ") {
-        let mut parts = after_sg.splitn(3, ' ');
-        let (Some(id_str), Some(sig_name), Some(comment_raw)) =
-            (parts.next(), parts.next(), parts.next())
-        else {
-            return Ok(());
-        };
-        let raw_val: u32 = id_str.parse().map_err(|_| DbcError::Syntax {
-            line,
-            message: format!("invalid CM_ SG_ ID '{id_str}'"),
-        })?;
-        let raw_id = raw_val & 0x1FFF_FFFF;
-        let is_ext = (raw_val & 0x8000_0000) != 0;
-        let text = unquote(comment_raw.trim().trim_end_matches(';').trim());
-        if let Some(msg) = db
-            .messages
-            .iter_mut()
-            .find(|m| m.raw_id == raw_id && m.is_extended == is_ext)
-        {
-            if let Some(sig) = msg.signals.iter_mut().find(|s| s.name == sig_name) {
-                sig.comment = Some(text);
-            }
-        }
-    }
-    Ok(())
+/// Reads the attribute `"<name>" [<target>] <value>;`. `None` if it is not one of the two that hold
+/// long names.
+fn read_long_name(reader: &mut Reader) -> Result<Option<LongName>, DbcError> {
+    let attribute = reader.text("a quoted attribute name")?;
+    let target = read_target(reader)?;
+    let name = if reader.peek() == Some('"') {
+        reader.text("a quoted value")?
+    } else {
+        reader.name("a value")?;
+        String::new()
+    };
+    reader.end_record()?;
+    let Some((id, signal)) = target else {
+        return Ok(None);
+    };
+    let expected = match signal {
+        Some(_) => "SystemSignalLongSymbol",
+        None => "SystemMessageLongSymbol",
+    };
+    let is_long_name = attribute == expected && !name.is_empty();
+    Ok(is_long_name.then_some(LongName { id, signal, name }))
 }
 
 /// Decodes Windows-1252, which is Latin-1 except for 0x80 to 0x9F.
@@ -997,10 +820,4 @@ fn windows_1252(input: &[u8]) -> String {
             _ => char::from(byte),
         })
         .collect()
-}
-
-fn unquote(raw: &str) -> String {
-    // The closing quote is missing on the first line of a comment that runs over several lines.
-    let text = raw.strip_prefix('"').unwrap_or(raw);
-    text.strip_suffix('"').unwrap_or(text).to_owned()
 }

@@ -3,6 +3,7 @@
 pub mod candump;
 pub mod codegen;
 pub mod dbc;
+mod reader;
 
 #[cfg(test)]
 mod tests {
@@ -127,13 +128,6 @@ SIG_VALTYPE_ 5 Short_Value : 1;
             parse(0xA000_0000).unwrap_err().to_string(),
             "line 2: ID 0x20000000 of message 'Msg' has more than 29 bits"
         );
-    }
-
-    #[test]
-    fn a_comment_over_several_lines_keeps_its_first_line() {
-        let dbc = "BO_ 5 Msg: 8 ECU\nCM_ BO_ 5 \"First line\nsecond line\";\n";
-        let db = dbc::DbcDatabase::parse(dbc).unwrap();
-        assert_eq!(db.messages[0].comment.as_deref(), Some("First line"));
     }
 
     #[test]
