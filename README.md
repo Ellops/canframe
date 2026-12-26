@@ -4,7 +4,7 @@ Zero-allocation `#![no_std]`, zero-dependency `CAN` 2.0B / `CAN-FD` signal codec
 
 `#![forbid(unsafe_code)]` across the entire workspace.
 
-![canframe Intel 8B, Motorola 8B, and CAN-FD 64B encode/decode throughput across 1M frames](docs/bench.png)
+![canframe Intel 8B, Motorola 8B, and CAN-FD 64B encode/decode throughput across 1M frames](https://raw.githubusercontent.com/Ellops/canframe/main/docs/bench.png)
 
 *Regenerate the chart with `python bench/plot.py`.*
 
@@ -26,13 +26,13 @@ Zero-allocation `#![no_std]`, zero-dependency `CAN` 2.0B / `CAN-FD` signal codec
 ## Install
 
 ```bash
-cargo add --git https://github.com/Ellops/canframe canframe             # the codec, for firmware or a computer
-cargo install --git https://github.com/Ellops/canframe canframe-cli     # the `canframe` program
+cargo add canframe             # the codec, for firmware or a computer
+cargo install canframe-cli     # the `canframe` program
 ```
 
 ## CLI Examples
 
-Inspect the included original [`examples/motor_drive.dbc`](examples/motor_drive.dbc) (generic brushless motor controller + BMS telemetry):
+Inspect the included original [`examples/motor_drive.dbc`](https://github.com/Ellops/canframe/blob/main/examples/motor_drive.dbc) (generic brushless motor controller + BMS telemetry):
 
 ```bash
 cargo run --release --bin canframe -- inspect --dbc examples/motor_drive.dbc
@@ -62,7 +62,7 @@ Sample `decode --json` output:
 
 ### Multiplexed messages
 
-In [`examples/multiplexed.dbc`](examples/multiplexed.dbc), `Page` decides what the other bytes mean:
+In [`examples/multiplexed.dbc`](https://github.com/Ellops/canframe/blob/main/examples/multiplexed.dbc), `Page` decides what the other bytes mean:
 
 ```bash
 canframe inspect --dbc examples/multiplexed.dbc
@@ -78,7 +78,7 @@ BO_ 0x300 (STD) SensorPage — 8 bytes, TX=SENSOR
   ...
 ```
 
-The generated code for this file, `SensorPage::decode` and `encode`, is in [`crates/canframe-cli/tests/generated`](crates/canframe-cli/tests/generated/multiplexed.rs).
+The generated code for this file, `SensorPage::decode` and `encode`, is in [`crates/canframe-cli/tests/generated`](https://github.com/Ellops/canframe/blob/main/crates/canframe-cli/tests/generated/multiplexed.rs).
 
 ## Checked against other programs
 
@@ -100,7 +100,7 @@ The generated code for this file, `SensorPage::decode` and `encode`, is in [`cra
 
 ## Benchmarks
 
-Measured in `--release` on Windows 11 AMD64 (Ryzen 3 3200G, Rust `1.100.1`), single-threaded, 1,000,000 frames per workload via `std::hint::black_box`, median of 9 runs on 2026-12-26. The best and worst runs are in [`bench/results.md`](bench/results.md).
+Measured in `--release` on Windows 11 AMD64 (Ryzen 3 3200G, Rust `1.100.1`), single-threaded, 1,000,000 frames per workload via `std::hint::black_box`, median of 9 runs on 2026-12-26. The best and worst runs are in [`bench/results.md`](https://github.com/Ellops/canframe/blob/main/bench/results.md).
 
 | Workload | Encode | Decode |
 | :--- | ---: | ---: |
