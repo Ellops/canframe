@@ -98,6 +98,9 @@ pub struct CanFrame {
 impl CanFrame {
     /// Creates a frame from a payload slice (up to 8 B for classic `CAN`, 64 B for `CAN-FD`).
     ///
+    /// `CAN-FD` has no frames of some lengths, such as 13 B. They are accepted here;
+    /// [`len_to_dlc`] tells whether a length can be sent.
+    ///
     /// # Errors
     /// Returns [`CodecError::InvalidFrameLength`] if `payload` exceeds the frame format limit.
     pub fn new(id: CanId, payload: &[u8], is_fd: bool) -> Result<Self, CodecError> {
@@ -122,16 +125,16 @@ impl CanFrame {
         })
     }
 
-    /// Returns the active payload slice (`&self.data[..self.len as usize]`).
+    /// Returns the active payload slice: the first `len` bytes, or all 64 if `len` is larger.
     #[must_use]
     pub fn payload(&self) -> &[u8] {
-        &self.data[..usize::from(self.len)]
+        &self.data[..usize::from(self.len).min(64)]
     }
 
-    /// Returns the mutable active payload slice (`&mut self.data[..self.len as usize]`).
+    /// Returns the mutable active payload slice, as long as [`payload`](Self::payload).
     #[must_use]
     pub fn payload_mut(&mut self) -> &mut [u8] {
-        &mut self.data[..usize::from(self.len)]
+        &mut self.data[..usize::from(self.len).min(64)]
     }
 }
 

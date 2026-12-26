@@ -260,6 +260,15 @@ mod tests {
     }
 
     #[test]
+    fn a_wrong_length_field_does_not_panic() {
+        let mut frame = CanFrame::new(CanId::Standard(5), &[1, 2, 3], false).unwrap();
+        assert_eq!(frame.payload(), [1, 2, 3]);
+        frame.len = 200;
+        assert_eq!(frame.payload().len(), 64);
+        assert_eq!(frame.payload_mut().len(), 64);
+    }
+
+    #[test]
     fn adjacent_signals_do_not_clobber_each_other() {
         let mut buf = [0_u8; 8];
         pack_raw(&mut buf, 0, 5, ByteOrder::Intel, 0x15).unwrap();
