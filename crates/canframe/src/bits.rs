@@ -208,8 +208,10 @@ fn encode_raw_checked(scaled: f64, length: u8, value_type: ValueType) -> Result<
         }
         ValueType::Signed => {
             let scaled = round_nearest(scaled);
-            let (min_i, max_i) = signed_bounds(length);
-            if scaled < min_i as f64 || scaled > max_i as f64 {
+            // An `f64` holds 2^(length - 1) exactly. The largest value is one less, and from 55 bits
+            // on it would be rounded up to that number.
+            let limit = (1_u64 << (length - 1)) as f64;
+            if !(-limit..limit).contains(&scaled) {
                 return Err(CodecError::ValueOutOfRange);
             }
             let v = scaled as i64;

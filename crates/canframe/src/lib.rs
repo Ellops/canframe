@@ -162,6 +162,48 @@ mod tests {
         );
     }
 
+    fn integer_spec(length: u8, value_type: ValueType) -> SignalSpec {
+        SignalSpec {
+            start_bit: 0,
+            length,
+            byte_order: ByteOrder::Intel,
+            value_type,
+            factor: 1.0,
+            offset: 0.0,
+            min: 0.0,
+            max: 0.0,
+        }
+    }
+
+    #[test]
+    fn strict_encoding_refuses_the_first_value_past_the_end() {
+        for length in 1_u8..=64 {
+            for (value_type, bits) in [
+                (ValueType::Unsigned, length),
+                (ValueType::Signed, length - 1),
+            ] {
+                let spec = integer_spec(length, value_type);
+                let past_the_end = 2_f64.powi(i32::from(bits));
+                let mut buf = [0_u8; 8];
+                assert_eq!(
+                    encode_physical(&mut buf, &spec, past_the_end),
+                    Err(CodecError::ValueOutOfRange),
+                    "{length} bits, {value_type:?}"
+                );
+                // Clamped, it becomes the largest value: `bits` ones.
+                encode_physical_clamped(&mut buf, &spec, past_the_end).unwrap();
+                let largest = u64::MAX.checked_shr(64 - u32::from(bits)).unwrap_or(0);
+                assert_eq!(unpack_raw(&buf, 0, length, ByteOrder::Intel), Ok(largest));
+            }
+            // The other end, -2^(length - 1), belongs to a signed signal.
+            let spec = integer_spec(length, ValueType::Signed);
+            let mut buf = [0_u8; 8];
+            let lowest = -(2_f64.powi(i32::from(length) - 1));
+            encode_physical(&mut buf, &spec, lowest).unwrap();
+            assert_eq!(decode_physical(&buf, &spec), Ok(lowest));
+        }
+    }
+
     #[test]
     fn adjacent_signals_do_not_clobber_each_other() {
         let mut buf = [0_u8; 8];
