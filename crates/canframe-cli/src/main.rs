@@ -1,17 +1,19 @@
 //! CLI entrypoint for `canframe`: `inspect`, `decode`, `codegen`, and `bench`.
 
-use std::fmt::Write;
-use std::fs;
+use std::fmt;
+use std::fs::{self, File};
 use std::hint::black_box;
+use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
 use canframe::{decode_physical, encode_physical_clamped, ByteOrder, SignalSpec, ValueType};
-use canframe_cli::candump::decode_candump;
+use canframe_cli::candump::{DecodedFrame, LogDecoder};
 use canframe_cli::codegen::generate_rust;
 use canframe_cli::dbc::{DbcByteOrder, DbcDatabase, DbcSignal, DbcValueType};
 use clap::{Parser, Subcommand};
+use serde::ser::{SerializeSeq, Serializer};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -38,7 +40,7 @@ enum Commands {
         dbc: PathBuf,
         #[arg(long)]
         log: PathBuf,
-        /// Emit newline-free JSON array instead of text table.
+        /// Write a JSON array instead of text.
         #[arg(long)]
         json: bool,
     },
@@ -58,13 +60,36 @@ enum Commands {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    match cli.command {
-        Commands::Inspect { dbc } => run_inspect(&dbc),
-        Commands::Decode { dbc, log, json } => run_decode(&dbc, &log, json),
-        Commands::Codegen { dbc, out } => run_codegen(&dbc, out.as_deref()),
-        Commands::Bench { frames } => {
-            run_bench(frames);
-            Ok(())
+    let mut out = BufWriter::with_capacity(1 << 16, io::stdout().lock());
+    let result = match cli.command {
+        Commands::Inspect { dbc } => run_inspect(&mut out, &dbc),
+        Commands::Decode { dbc, log, json } => run_decode(&mut out, &dbc, &log, json),
+        Commands::Codegen { dbc, out: path } => run_codegen(&mut out, &dbc, path.as_deref()),
+        Commands::Bench { frames } => run_bench(&mut out, frames).map_err(Into::into),
+    };
+    match result {
+        // The reader of a pipe has seen enough, for example `head`.
+        Err(error) if is_closed_pipe(&error) => Ok(()),
+        result => result,
+    }
+}
+
+fn is_closed_pipe(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<io::Error>()
+        .is_some_and(|error| error.kind() == io::ErrorKind::BrokenPipe)
+}
+
+/// Shows very large and very small numbers with an exponent instead of hundreds of digits.
+struct Number(f64);
+
+impl fmt::Display for Number {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let size = self.0.abs();
+        if size >= 1e21 || (size > 0.0 && size < 1e-7) {
+            write!(f, "{:e}", self.0)
+        } else {
+            write!(f, "{}", self.0)
         }
     }
 }
@@ -74,19 +99,21 @@ fn load_dbc(path: &Path) -> Result<DbcDatabase> {
     DbcDatabase::parse_bytes(&bytes).with_context(|| format!("failed to parse {}", path.display()))
 }
 
-fn run_inspect(dbc_path: &Path) -> Result<()> {
+fn run_inspect(out: &mut impl Write, dbc_path: &Path) -> Result<()> {
     let db = load_dbc(dbc_path)?;
-    println!(
+    writeln!(
+        out,
         "DBC version: {} ({} messages)",
         db.version.as_deref().unwrap_or("unspecified"),
         db.messages.len()
-    );
+    )?;
     for msg in &db.messages {
         let kind = if msg.is_extended { "EXT" } else { "STD" };
-        println!(
+        writeln!(
+            out,
             "\nBO_ 0x{:X} ({kind}) {} — {} bytes, TX={}",
             msg.raw_id, msg.name, msg.dlc, msg.transmitter
-        );
+        )?;
         for sig in &msg.signals {
             let order = match sig.byte_order {
                 DbcByteOrder::Intel => "Intel@1",
@@ -98,72 +125,102 @@ fn run_inspect(dbc_path: &Path) -> Result<()> {
                 DbcValueType::Float32 => "f32",
                 DbcValueType::Float64 => "f64",
             };
-            println!(
+            writeln!(
+                out,
                 "  {:<20} start={:<3} len={:<2} {:<10} ({sign}) scale={} offset={} [{}|{}] \"{}\"{}",
                 sig.name,
                 sig.start_bit,
                 sig.length,
                 order,
-                sig.factor,
-                sig.offset,
-                sig.min,
-                sig.max,
+                Number(sig.factor),
+                Number(sig.offset),
+                Number(sig.min),
+                Number(sig.max),
                 sig.unit,
                 describe_multiplexing(sig)
-            );
+            )?;
         }
     }
+    out.flush()?;
     Ok(())
 }
 
 /// For example ` selector` or ` if Mode=1,4-7`; nothing for a plain signal.
 fn describe_multiplexing(sig: &DbcSignal) -> String {
-    let mut text = String::new();
-    if sig.is_selector {
-        text.push_str(" selector");
-    }
-    if let Some(multiplexing) = &sig.multiplexing {
-        let values = multiplexing.values("-", ",");
-        let _ = write!(text, " if {}={values}", multiplexing.selector);
-    }
-    text
+    let selector = if sig.is_selector { " selector" } else { "" };
+    let condition = sig.multiplexing.as_ref().map_or_else(String::new, |m| {
+        format!(" if {}={}", m.selector, m.values("-", ","))
+    });
+    format!("{selector}{condition}")
 }
 
-fn run_decode(dbc_path: &Path, log_path: &Path, json: bool) -> Result<()> {
+fn run_decode(out: &mut impl Write, dbc_path: &Path, log_path: &Path, json: bool) -> Result<()> {
     let db = load_dbc(dbc_path)?;
-    let log_text = fs::read_to_string(log_path)
-        .with_context(|| format!("failed to read {}", log_path.display()))?;
-    let frames = decode_candump(&db, &log_text);
+    let failed_to_read = || format!("failed to read {}", log_path.display());
+    let log = File::open(log_path).with_context(failed_to_read)?;
+    let mut decoder = LogDecoder::new(&db, BufReader::new(log));
     if json {
-        println!("{}", serde_json::to_string_pretty(&frames)?);
-    } else {
-        for f in &frames {
-            let ts = f
-                .timestamp
-                .map_or_else(|| "-".to_owned(), |v| format!("{v:.6}"));
-            println!("{ts} {} {} ({})", f.interface, f.message, f.id_hex);
-            for (name, val) in &f.signals {
-                println!("  {name:<20} = {val}");
-            }
+        let mut serializer = serde_json::Serializer::pretty(&mut *out);
+        let mut list = serializer.serialize_seq(None).map_err(io::Error::from)?;
+        for frame in decoder.by_ref() {
+            let frame = frame.with_context(failed_to_read)?;
+            list.serialize_element(&frame).map_err(io::Error::from)?;
         }
+        list.end().map_err(io::Error::from)?;
+        writeln!(out)?;
+    } else {
+        for frame in decoder.by_ref() {
+            write_frame(out, &frame.with_context(failed_to_read)?)?;
+        }
+    }
+    out.flush()?;
+
+    let skipped = decoder.skipped();
+    if let Some(first) = skipped.first_unknown_line {
+        let count = skipped.unknown_lines;
+        eprintln!("note: lines that are no candump frame: {count}, the first is line {first}");
+    }
+    if skipped.unknown_ids > 0 {
+        let count = skipped.unknown_ids;
+        eprintln!("note: frames with an ID that is not in the DBC file: {count}");
     }
     Ok(())
 }
 
-fn run_codegen(dbc_path: &Path, out_path: Option<&Path>) -> Result<()> {
+fn write_frame(out: &mut impl Write, frame: &DecodedFrame) -> io::Result<()> {
+    match frame.timestamp {
+        Some(seconds) => write!(out, "{seconds:.6}")?,
+        None => write!(out, "-")?,
+    }
+    let DecodedFrame {
+        interface,
+        id_hex,
+        message,
+        signals,
+        ..
+    } = frame;
+    writeln!(out, " {interface} {message} ({id_hex})")?;
+    for (name, value) in signals {
+        writeln!(out, "  {name:<20} = {}", Number(*value))?;
+    }
+    Ok(())
+}
+
+fn run_codegen(out: &mut impl Write, dbc_path: &Path, out_path: Option<&Path>) -> Result<()> {
     let db = load_dbc(dbc_path)?;
     let code = generate_rust(&db);
     if let Some(path) = out_path {
         fs::write(path, code).with_context(|| format!("failed to write {}", path.display()))?;
-        println!("wrote {}", path.display());
+        writeln!(out, "wrote {}", path.display())?;
     } else {
-        print!("{code}");
+        out.write_all(code.as_bytes())?;
     }
+    out.flush()?;
     Ok(())
 }
 
 #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
-fn run_bench(frames: usize) {
+fn run_bench(out: &mut impl Write, frames: usize) -> io::Result<()> {
     let intel_specs = [
         SignalSpec {
             start_bit: 0,
@@ -265,32 +322,42 @@ fn run_bench(frames: usize) {
         },
     ];
 
-    println!("canframe benchmark ({frames} frames per workload)");
+    writeln!(out, "canframe benchmark ({frames} frames per workload)")?;
     bench_profile(
+        out,
         "Intel 8B (3 signals)",
         frames,
         &mut [0_u8; 8],
         &intel_specs,
         &[3000.0, -12.5, 55.0],
-    );
+    )?;
     bench_profile(
+        out,
         "Motorola 8B (3 signals)",
         frames,
         &mut [0_u8; 8],
         &moto_specs,
         &[48.25, -15.5, 82.0],
-    );
+    )?;
     bench_profile(
+        out,
         "CAN-FD 64B (5 mixed signals)",
         frames,
         &mut [0_u8; 64],
         &fd_specs,
         &[3000.0, -12.5, 123.456, -42.1, 250.5],
-    );
+    )
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn bench_profile(label: &str, frames: usize, buf: &mut [u8], specs: &[SignalSpec], values: &[f64]) {
+fn bench_profile(
+    out: &mut impl Write,
+    label: &str,
+    frames: usize,
+    buf: &mut [u8],
+    specs: &[SignalSpec],
+    values: &[f64],
+) -> io::Result<()> {
     let t_enc = Instant::now();
     for i in 0..frames {
         let delta = (i & 7) as f64;
@@ -322,7 +389,9 @@ fn bench_profile(label: &str, frames: usize, buf: &mut [u8], specs: &[SignalSpec
     let dec_nanos = (dec_secs * 1e9) / (frames as f64).max(1.0);
     black_box(acc);
 
-    println!(
+    writeln!(
+        out,
         "  {label:<30} encode: {enc_millis:6.2} ms ({enc_fps:10.0} frames/s, {enc_nanos:6.1} ns/frame) | decode: {dec_millis:6.2} ms ({dec_fps:10.0} frames/s, {dec_nanos:6.1} ns/frame)"
-    );
+    )?;
+    out.flush()
 }
