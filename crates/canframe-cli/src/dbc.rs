@@ -291,15 +291,8 @@ impl DbcDatabase {
 
     fn validate_geometry(&self) -> Result<(), DbcError> {
         for msg in &self.messages {
-            if msg.dlc > 64 {
-                return Err(DbcError::InvalidDlc {
-                    message: msg.name.clone(),
-                    dlc: msg.dlc,
-                });
-            }
             let max_bytes = usize::from(msg.dlc);
-            // The bits of every signal so far, one bit per bit of a 64-byte frame.
-            let mut layouts: Vec<[u64; 8]> = Vec::with_capacity(msg.signals.len());
+            let mut layouts: Vec<Layout> = Vec::with_capacity(msg.signals.len());
             for sig in &msg.signals {
                 if sig.length == 0 || sig.length > 64 {
                     return Err(DbcError::InvalidSignalLength {
@@ -308,7 +301,10 @@ impl DbcDatabase {
                         length: sig.length,
                     });
                 }
-                let mut layout = [0_u64; 8];
+                let mut layout = Layout {
+                    first_byte: usize::from(sig.start_bit / 8),
+                    bits: [0; 9],
+                };
                 for step in 0..sig.length {
                     let (byte_idx, bit_idx) =
                         bit_position(sig.start_bit, step, sig.spec().byte_order);
@@ -320,21 +316,21 @@ impl DbcDatabase {
                             dlc: msg.dlc,
                         });
                     }
-                    layout[byte_idx / 8] |= 1 << (byte_idx % 8 * 8 + usize::from(bit_idx));
+                    layout.bits[byte_idx - layout.first_byte] |= 1 << bit_idx;
                 }
                 for (other, taken) in msg.signals.iter().zip(&layouts) {
-                    let shared = (0..8).find(|&word| layout[word] & taken[word] != 0);
-                    let Some(word) = shared else { continue };
+                    let Some((byte, bit)) = layout.shared_bit(taken) else {
+                        continue;
+                    };
                     if msg.exclude_each_other(other, sig) {
                         continue;
                     }
-                    let bit = (layout[word] & taken[word]).trailing_zeros();
                     return Err(DbcError::BitOverlap {
                         message: msg.name.clone(),
                         first: other.name.clone(),
                         second: sig.name.clone(),
-                        byte: word * 8 + bit as usize / 8,
-                        bit: (bit % 8) as u8,
+                        byte,
+                        bit,
                     });
                 }
                 layouts.push(layout);
@@ -344,13 +340,32 @@ impl DbcDatabase {
     }
 }
 
+/// The bits of a signal in the bytes from `first_byte` on. 64 bits touch nine bytes at most.
+struct Layout {
+    first_byte: usize,
+    bits: [u8; 9],
+}
+
+impl Layout {
+    /// Byte and bit of the first place that belongs to both signals.
+    fn shared_bit(&self, other: &Self) -> Option<(usize, u8)> {
+        let bits_of_other = |byte: usize| other.bits.get(byte.checked_sub(other.first_byte)?);
+        self.bits.iter().enumerate().find_map(|(at, bits)| {
+            let byte = self.first_byte + at;
+            let shared = bits & bits_of_other(byte)?;
+            (shared != 0).then(|| (byte, (shared.trailing_zeros() % 8) as u8))
+        })
+    }
+}
+
 /// Parsed `BO_` message record.
 #[derive(Debug, Clone, Serialize)]
 pub struct DbcMessage {
     pub raw_id: u32,
     pub is_extended: bool,
     pub name: String,
-    pub dlc: u8,
+    /// Length in bytes. More than 64 is possible: J1939 sends such messages in several frames.
+    pub dlc: u16,
     pub transmitter: String,
     pub comment: Option<String>,
     pub signals: Vec<DbcSignal>,
@@ -608,8 +623,6 @@ pub enum DbcError {
     },
     #[error("message '{message}' has two signals with the name '{signal}'")]
     DuplicateSignal { message: String, signal: String },
-    #[error("message '{message}' has invalid length {dlc} (max 64)")]
-    InvalidDlc { message: String, dlc: u8 },
     #[error("signal '{message}.{signal}' has invalid bit length {length} (expected 1..=64)")]
     InvalidSignalLength {
         message: String,
@@ -621,7 +634,7 @@ pub enum DbcError {
         message: String,
         signal: String,
         byte: usize,
-        dlc: u8,
+        dlc: u16,
     },
     #[error(
         "bit overlap in '{message}': '{first}' and '{second}' both occupy byte {byte} bit {bit}"

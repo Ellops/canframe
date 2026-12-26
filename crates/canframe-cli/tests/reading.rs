@@ -224,6 +224,31 @@ fn says_what_is_wrong_with_utf_16_and_empty_files() {
 }
 
 #[test]
+fn reads_messages_that_need_several_frames() {
+    // J1939 sends messages of up to 1785 bytes in pieces. The rest of such a file is still of use.
+    let dbc = PLAIN
+        .replace("Second: 4", "Second: 1785")
+        .replace("Force : 0|32", "Force : 14248|32");
+    let db = DbcDatabase::parse(&dbc).unwrap();
+    assert_eq!(db.messages[1].dlc, 1785);
+    assert_eq!(
+        error(&dbc.replace("14248|32", "14249|32")),
+        "signal 'Second.Force' exceeds frame length 1785 at byte 1785"
+    );
+    let two = " SG_ Force : 14248|32@1- (1,0) [0|0] \"N\" HOST\n";
+    assert!(dbc.contains(two));
+    let twice = format!(
+        "{two}{}",
+        two.replace("Force : 14248|32", "Other : 14279|8")
+    );
+    assert_eq!(
+        error(&dbc.replace(two, &twice.replace("14279|8@1", "14279|8@0"))),
+        "bit overlap in 'Second': 'Force' and 'Other' both occupy byte 1784 bit 0"
+    );
+    assert!(DbcDatabase::parse(&dbc.replace(two, &twice.replace("14279", "14240"))).is_ok());
+}
+
+#[test]
 fn names_may_start_with_a_digit() {
     let dbc = PLAIN.replace("First", "2017_1").replace("Speed", "5_SEC");
     let db = DbcDatabase::parse(&dbc).unwrap();
