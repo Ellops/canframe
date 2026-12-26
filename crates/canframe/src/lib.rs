@@ -57,6 +57,22 @@ mod tests {
     }
 
     #[test]
+    fn motorola_steps_go_down_and_then_to_the_next_byte() {
+        for start_bit in 0_u16..512 {
+            let (mut byte, mut bit) = bit_position(start_bit, 0, ByteOrder::Intel);
+            for step in 0..=u8::MAX {
+                let position = bit_position(start_bit, step, ByteOrder::Motorola);
+                assert_eq!(position, (byte, bit), "start {start_bit}, step {step}");
+                (byte, bit) = if bit == 0 {
+                    (byte + 1, 7)
+                } else {
+                    (byte, bit - 1)
+                };
+            }
+        }
+    }
+
+    #[test]
     fn can_fd_64_byte_physical_roundtrip_and_signed() {
         let mut buf = [0_u8; 64];
         let spec = SignalSpec {

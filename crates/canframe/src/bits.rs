@@ -17,19 +17,9 @@ pub const fn bit_position(start_bit: u16, step: u8, order: ByteOrder) -> (usize,
             (pos / 8, (pos % 8) as u8)
         }
         ByteOrder::Motorola => {
-            let mut byte = (start_bit / 8) as usize;
-            let mut bit = (start_bit % 8) as u8;
-            let mut remaining = step;
-            while remaining > 0 {
-                if bit == 0 {
-                    byte += 1;
-                    bit = 7;
-                } else {
-                    bit -= 1;
-                }
-                remaining -= 1;
-            }
-            (byte, bit)
+            // Counted from bit 7 of byte 0 downwards, the steps follow each other.
+            let pos = (start_bit ^ 7) as usize + step as usize;
+            (pos / 8, 7 - (pos % 8) as u8)
         }
     }
 }
