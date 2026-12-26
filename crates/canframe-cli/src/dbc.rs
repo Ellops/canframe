@@ -32,6 +32,12 @@ impl DbcDatabase {
     /// # Errors
     /// Returns [`DbcError`] like [`parse`](Self::parse).
     pub fn parse_bytes(input: &[u8]) -> Result<Self, DbcError> {
+        if input.starts_with(&[0xFF, 0xFE]) || input.starts_with(&[0xFE, 0xFF]) {
+            return Err(DbcError::Syntax {
+                line: 1,
+                message: "the file is UTF-16; save it as UTF-8".to_owned(),
+            });
+        }
         match std::str::from_utf8(input) {
             Ok(text) => Self::parse(text),
             Err(_) => Self::parse(&windows_1252(input)),
@@ -52,6 +58,9 @@ impl DbcDatabase {
         let mut long_names: Vec<LongName> = Vec::new();
 
         let mut reader = Reader::new(input);
+        if reader.peek().is_none() {
+            return Err(reader.error("the file has no records".to_owned()));
+        }
         while let Some(keyword) = reader.next_record()? {
             match keyword {
                 "VERSION" => db.version = reader.read_or_skip(|r| r.text("a quoted version"))?,

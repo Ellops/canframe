@@ -209,6 +209,21 @@ fn refuses_two_signals_or_messages_that_it_could_not_tell_apart() {
 }
 
 #[test]
+fn says_what_is_wrong_with_utf_16_and_empty_files() {
+    let error = |bytes: &[u8]| DbcDatabase::parse_bytes(bytes).unwrap_err().to_string();
+    // This is what `>` writes in Windows PowerShell.
+    let mut utf16 = vec![0xFF, 0xFE];
+    utf16.extend(PLAIN.encode_utf16().flat_map(u16::to_le_bytes));
+    let expected = "line 1: the file is UTF-16; save it as UTF-8";
+    assert_eq!(error(&utf16), expected);
+    assert_eq!(error(&[0xFE, 0xFF, 0, b'V']), expected);
+    for empty in ["", " \r\n\n", "\u{feff}", "// Nothing.\n"] {
+        assert_eq!(error(empty.as_bytes()), "line 1: the file has no records");
+    }
+    assert!(DbcDatabase::parse("VERSION \"\"\n").is_ok());
+}
+
+#[test]
 fn names_may_start_with_a_digit() {
     let dbc = PLAIN.replace("First", "2017_1").replace("Speed", "5_SEC");
     let db = DbcDatabase::parse(&dbc).unwrap();
