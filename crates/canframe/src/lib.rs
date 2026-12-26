@@ -235,6 +235,31 @@ mod tests {
     }
 
     #[test]
+    fn a_signal_that_does_not_fit_changes_nothing() {
+        for (order, start_bit) in [(ByteOrder::Intel, 8), (ByteOrder::Motorola, 15)] {
+            let mut buf = [0x55_u8; 2];
+            assert_eq!(
+                pack_raw(&mut buf, start_bit, 12, order, 0xFFF),
+                Err(CodecError::OutOfBounds {
+                    byte: 2,
+                    payload_len: 2
+                })
+            );
+            assert_eq!(buf, [0x55; 2], "{order:?}");
+            // Eight bits do fit.
+            pack_raw(&mut buf, start_bit, 8, order, 0xFF).unwrap();
+            assert_eq!(buf, [0x55, 0xFF], "{order:?}");
+        }
+        assert_eq!(
+            pack_raw(&mut [0_u8; 2], 40, 1, ByteOrder::Intel, 1),
+            Err(CodecError::OutOfBounds {
+                byte: 5,
+                payload_len: 2
+            })
+        );
+    }
+
+    #[test]
     fn adjacent_signals_do_not_clobber_each_other() {
         let mut buf = [0_u8; 8];
         pack_raw(&mut buf, 0, 5, ByteOrder::Intel, 0x15).unwrap();

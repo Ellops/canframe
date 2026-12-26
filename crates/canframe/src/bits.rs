@@ -83,7 +83,7 @@ pub fn unpack_signed(
 ///
 /// # Errors
 /// Returns [`CodecError::InvalidBitLength`] when `length` is outside `1..=64`, or
-/// [`CodecError::OutOfBounds`] when any signal bit lies outside `data`.
+/// [`CodecError::OutOfBounds`] when any signal bit lies outside `data`, which then stays as it is.
 pub fn pack_raw(
     data: &mut [u8],
     start_bit: u16,
@@ -95,12 +95,15 @@ pub fn pack_raw(
         return Err(CodecError::InvalidBitLength { length });
     }
     let payload_len = data.len();
+    let outside = |byte| CodecError::OutOfBounds { byte, payload_len };
+    // Checked before the first write, so that a signal is written as a whole or not at all.
+    let (last_byte, _) = bit_position(start_bit, length - 1, order);
+    if last_byte >= payload_len {
+        return Err(outside(payload_len.max(usize::from(start_bit / 8))));
+    }
     for step in 0..length {
         let (byte_idx, bit_idx) = bit_position(start_bit, step, order);
-        let byte = data.get_mut(byte_idx).ok_or(CodecError::OutOfBounds {
-            byte: byte_idx,
-            payload_len,
-        })?;
+        let byte = data.get_mut(byte_idx).ok_or(outside(byte_idx))?;
         let src_shift = match order {
             ByteOrder::Intel => step,
             ByteOrder::Motorola => length - 1 - step,
