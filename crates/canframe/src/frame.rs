@@ -190,11 +190,25 @@ impl SignalSpec {
 /// Errors returned by `canframe` validation, packing, and unpacking routines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodecError {
-    InvalidCanId { raw: u32 },
-    InvalidFrameLength { len: usize, max: usize },
-    InvalidBitLength { length: u8 },
-    InvalidFloatLength { length: u8, expected: u8 },
-    OutOfBounds { byte: usize, payload_len: usize },
+    InvalidCanId {
+        raw: u32,
+    },
+    InvalidFrameLength {
+        len: usize,
+        max: usize,
+    },
+    InvalidBitLength {
+        length: u8,
+    },
+    InvalidFloatLength {
+        length: u8,
+        expected: u8,
+    },
+    OutOfBounds {
+        byte: usize,
+        payload_len: usize,
+    },
+    /// The factor is zero, or factor or offset is NaN or infinite.
     ZeroScaleFactor,
     ValueOutOfRange,
 }
@@ -218,8 +232,13 @@ impl fmt::Display for CodecError {
                     "signal accesses byte index {byte} outside {payload_len}-byte payload"
                 )
             }
-            Self::ZeroScaleFactor => write!(f, "signal scale factor must be nonzero"),
-            Self::ValueOutOfRange => write!(f, "physical value overflows signal bit width"),
+            Self::ZeroScaleFactor => {
+                write!(
+                    f,
+                    "signal factor must be nonzero, and factor and offset finite"
+                )
+            }
+            Self::ValueOutOfRange => write!(f, "physical value is outside the range of the signal"),
         }
     }
 }

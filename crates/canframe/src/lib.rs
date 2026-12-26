@@ -205,6 +205,36 @@ mod tests {
     }
 
     #[test]
+    fn nan_and_infinity_are_refused_with_the_right_error() {
+        for value_type in [ValueType::Unsigned, ValueType::Signed, ValueType::Float32] {
+            let good = integer_spec(32, value_type);
+            let mut buf = [0x55_u8; 8];
+            for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                let error = Err(CodecError::ValueOutOfRange);
+                assert_eq!(encode_physical(&mut buf, &good, value), error);
+                assert_eq!(encode_physical_clamped(&mut buf, &good, value), error);
+            }
+            for (factor, offset) in [
+                (0.0, 0.0),
+                (f64::NAN, 0.0),
+                (f64::INFINITY, 0.0),
+                (1.0, f64::NAN),
+                (1.0, f64::INFINITY),
+            ] {
+                let spec = SignalSpec {
+                    factor,
+                    offset,
+                    ..good
+                };
+                let error = Err(CodecError::ZeroScaleFactor);
+                assert_eq!(encode_physical(&mut buf, &spec, 1.0), error);
+                assert_eq!(encode_physical_clamped(&mut buf, &spec, 1.0), error);
+            }
+            assert_eq!(buf, [0x55; 8]);
+        }
+    }
+
+    #[test]
     fn adjacent_signals_do_not_clobber_each_other() {
         let mut buf = [0_u8; 8];
         pack_raw(&mut buf, 0, 5, ByteOrder::Intel, 0x15).unwrap();

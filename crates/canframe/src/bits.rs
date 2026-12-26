@@ -134,13 +134,11 @@ pub fn decode_physical(data: &[u8], spec: &SignalSpec) -> Result<f64, CodecError
 /// (narrowed to `f32` for [`ValueType::Float32`]).
 ///
 /// # Errors
-/// Returns [`CodecError::ZeroScaleFactor`], [`CodecError::ValueOutOfRange`], or geometry errors.
+/// Returns [`CodecError::ZeroScaleFactor`] if `spec` has no usable scale,
+/// [`CodecError::ValueOutOfRange`] if the signal cannot hold `value`, or geometry errors. NaN and
+/// infinity are always out of range, also for float signals.
 pub fn encode_physical(data: &mut [u8], spec: &SignalSpec, value: f64) -> Result<(), CodecError> {
-    spec.check_length()?;
-    if spec.factor == 0.0 || !spec.factor.is_finite() || !value.is_finite() {
-        return Err(CodecError::ZeroScaleFactor);
-    }
-    let scaled = (value - spec.offset) / spec.factor;
+    let scaled = to_raw_scale(spec, value)?;
     let raw = encode_raw_checked(scaled, spec.length, spec.value_type)?;
     pack_raw(data, spec.start_bit, spec.length, spec.byte_order, raw)
 }
@@ -148,19 +146,28 @@ pub fn encode_physical(data: &mut [u8], spec: &SignalSpec, value: f64) -> Result
 /// Encodes a physical `f64` value into `data`, saturating to the signal's representable range.
 ///
 /// # Errors
-/// Returns [`CodecError::ZeroScaleFactor`] or geometry errors.
+/// Returns [`CodecError::ZeroScaleFactor`] if `spec` has no usable scale,
+/// [`CodecError::ValueOutOfRange`] if `value` is NaN or infinite, or geometry errors.
 pub fn encode_physical_clamped(
     data: &mut [u8],
     spec: &SignalSpec,
     value: f64,
 ) -> Result<(), CodecError> {
-    spec.check_length()?;
-    if spec.factor == 0.0 || !spec.factor.is_finite() || !value.is_finite() {
-        return Err(CodecError::ZeroScaleFactor);
-    }
-    let scaled = (value - spec.offset) / spec.factor;
+    let scaled = to_raw_scale(spec, value)?;
     let raw = encode_raw_clamped(scaled, spec.length, spec.value_type);
     pack_raw(data, spec.start_bit, spec.length, spec.byte_order, raw)
+}
+
+/// Undoes factor and offset. The result is not rounded yet.
+fn to_raw_scale(spec: &SignalSpec, value: f64) -> Result<f64, CodecError> {
+    spec.check_length()?;
+    if spec.factor == 0.0 || !spec.factor.is_finite() || !spec.offset.is_finite() {
+        return Err(CodecError::ZeroScaleFactor);
+    }
+    if !value.is_finite() {
+        return Err(CodecError::ValueOutOfRange);
+    }
+    Ok((value - spec.offset) / spec.factor)
 }
 
 /// `no_std`-compatible round-to-nearest (ties away from zero), matching `f64::round`.
