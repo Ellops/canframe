@@ -121,8 +121,8 @@ cargo build --release -j 2 --bin canframe
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -j 2 -- -D warnings
 cargo test --workspace -j 2
-cargo check -p canframe --no-default-features --target thumbv7em-none-eabihf -j 2
-cargo check -p canframe --no-default-features --target riscv32imc-unknown-none-elf -j 2
+cargo check -p canframe --target thumbv7em-none-eabihf -j 2
+cargo check -p canframe --target riscv32imc-unknown-none-elf -j 2
 ```
 
 Tests cover known Intel/Motorola vectors, `CAN-FD` 64-byte signed round-trips, non-clobbering neighboring writes, `DLC` mapping, `proptest` round-trips across arbitrary bit offsets/widths `1..=64` for both byte orders, IEEE 754 float/double signals (known vectors and a `proptest` round-trip of random finite `f32` values), `DBC` overlap & out-of-frame rejection, records in unusual spelling and damaged files, multiplexing, `candump` decoding, what the program writes and how it ends, and generated code that is compiled into the tests and has to agree with the decoder on random frames.

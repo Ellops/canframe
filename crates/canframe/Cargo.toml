@@ -11,10 +11,6 @@ readme = "../../README.md"
 keywords = ["can", "canbus", "dbc", "automotive", "no_std"]
 categories = ["embedded", "no-std::no-alloc", "encoding"]
 
-[features]
-default = ["std"]
-std = []
-
 [lints]
 workspace = true
 
