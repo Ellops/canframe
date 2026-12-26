@@ -11,7 +11,8 @@ use canframe_cli::dbc::DbcDatabase;
 mod generated;
 
 use generated::{
-    _2ndAxle as SecondAxle, CanFrame_, CodecError_, Option2, Option_, Result_, Wheel1, Wheel1_2,
+    _2ndAxle as SecondAxle, CanFrame_, CanId_, CodecError_, Option2, Option_, Result_, Wheel1,
+    Wheel1_2,
 };
 
 #[test]
@@ -71,4 +72,19 @@ fn messages_may_have_the_names_that_the_code_uses() {
         CodecError_::ID,
     ];
     assert_eq!(ids, [0x102, 0x103, 0x104, 0x105, 0x106, 0x107]);
+}
+
+#[test]
+fn an_extended_id_is_not_a_standard_one() {
+    assert_eq!(CodecError_::CAN_ID, CanId::Standard(0x107));
+    assert_eq!(CanId_::CAN_ID, CanId::Extended(0x107));
+    assert_eq!(CodecError_::ID, CanId_::ID);
+    // The constants can be patterns.
+    let name = |id| match id {
+        CodecError_::CAN_ID => "Codec-Error",
+        CanId_::CAN_ID => "CanId",
+        _ => "",
+    };
+    assert_eq!(name(CanId::Standard(0x107)), "Codec-Error");
+    assert_eq!(name(CanId::Extended(0x107)), "CanId");
 }

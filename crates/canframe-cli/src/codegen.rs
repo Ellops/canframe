@@ -24,7 +24,7 @@ pub fn generate_rust(db: &DbcDatabase) -> String {
     let _ = writeln!(out);
     let _ = writeln!(
         out,
-        "use canframe::{{decode_physical, encode_physical_clamped, unpack_raw, ByteOrder, CanFrame, CodecError, SignalSpec, ValueType}};"
+        "use canframe::{{decode_physical, encode_physical_clamped, unpack_raw, ByteOrder, CanFrame, CanId, CodecError, SignalSpec, ValueType}};"
     );
     let _ = writeln!(out);
 
@@ -52,6 +52,16 @@ pub fn generate_rust(db: &DbcDatabase) -> String {
 
         let _ = writeln!(out, "impl {name} {{");
         let _ = writeln!(out, "    pub const ID: u32 = 0x{:X};", msg.raw_id);
+        let kind = if msg.is_extended {
+            "Extended"
+        } else {
+            "Standard"
+        };
+        let _ = writeln!(
+            out,
+            "    pub const CAN_ID: CanId = CanId::{kind}(0x{:X});",
+            msg.raw_id
+        );
         let _ = writeln!(out, "    pub const DLC: usize = {};", msg.dlc);
         let _ = writeln!(out);
 
@@ -232,6 +242,7 @@ fn unique_names<'a>(
 const USED_TYPES: &[&str] = &[
     "ByteOrder",
     "CanFrame",
+    "CanId",
     "CodecError",
     "Option",
     "Result",

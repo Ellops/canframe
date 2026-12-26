@@ -37,6 +37,10 @@ BO_ 262 can_frame: 8 ECU
 BO_ 263 Codec-Error: 8 ECU
  SG_ out : 0|8@1+ (1,0) [0|255] "" HOST
 
+BO_ 2147483911 CanId: 8 ECU
+ SG_ ID : 0|8@1+ (1,0) [0|255] "" HOST
+ SG_ CAN_ID : 8|8@1+ (1,0) [0|255] "" HOST
+
 SG_MUL_VAL_ 257 PAGE Page 1-1;
 SG_MUL_VAL_ 257 page Page 0-0, 2-4, 4-5, 3-3;
 SG_MUL_VAL_ 257 Speed Page 0-0;
